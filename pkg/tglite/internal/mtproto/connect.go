@@ -47,9 +47,7 @@ func (c *Conn) connect(ctx context.Context) (rErr error) {
 			multierr.AppendInto(&rErr, conn.Close())
 		}
 	}()
-	if c.pfs {
-		return c.connectPFS(ctx)
-	}
+	// tglite: PFS removed, see UPSTREAM.md
 
 	session := c.session()
 	if session.Key.Zero() {
@@ -82,32 +80,7 @@ func (c *Conn) connect(ctx context.Context) (rErr error) {
 	return nil
 }
 
-func (c *Conn) connectPFS(ctx context.Context) error {
-	if c.permKey.Zero() {
-		c.log.Info(ctx, "Generating new permanent auth key")
-		start := c.clock.Now()
-		if err := c.createPermAuthKey(ctx); err != nil {
-			return errors.Wrap(err, "create permanent auth key")
-		}
-		c.log.Info(ctx, "Permanent auth key generated",
-			log.Duration("duration", c.clock.Now().Sub(start)),
-		)
-	} else {
-		// Reuse persisted permanent key to keep existing authorization.
-		c.log.Info(ctx, "Permanent key already exists")
-	}
-
-	c.log.Info(ctx, "Generating new temporary auth key")
-	start := c.clock.Now()
-	if err := c.createTempAuthKey(ctx); err != nil {
-		return errors.Wrap(err, "create temporary auth key")
-	}
-	c.log.Info(ctx, "Temporary auth key generated",
-		log.Duration("duration", c.clock.Now().Sub(start)),
-	)
-
-	return nil
-}
+// tglite: PFS removed, see UPSTREAM.md
 
 func (c *Conn) runExchange(
 	ctx context.Context,
@@ -119,10 +92,7 @@ func (c *Conn) runExchange(
 		WithLogger(c.log.Named("exchange").Logger()).
 		WithTimeout(c.exchangeTimeout).
 		WithRand(c.rand)
-	if mode == exchange.ExchangeModeTemporary {
-		// Temporary mode maps to p_q_inner_data_temp_dc in exchange package.
-		ex = ex.WithTempMode(expiresIn)
-	}
+	// tglite: PFS removed, see UPSTREAM.md (mode and expiresIn are unused)
 	return ex.Client(c.rsaPublicKeys).Run(ctx)
 }
 
@@ -173,56 +143,7 @@ func (c *Conn) createAuthKey(ctx context.Context) error {
 	return nil
 }
 
-func (c *Conn) createPermAuthKey(ctx context.Context) error {
-	c.exchangeLock.Lock()
-	defer c.exchangeLock.Unlock()
-
-	c.logExchangeInit(ctx)
-	r, err := c.runExchange(ctx, exchange.ExchangeModePermanent, 0)
-	if err != nil {
-		return err
-	}
-	c.observeExchangeTime(r.ServerTime)
-
-	c.sessionMux.Lock()
-	c.permKey = r.AuthKey
-	// Creation timestamp is used by ENCRYPTED_MESSAGE_INVALID recovery policy.
-	c.permKeyCreatedAt = c.clock.Now().Unix()
-	c.sessionMux.Unlock()
-
-	c.traceKey(WireKeyCreated, r.AuthKey, false)
-	return nil
-}
-
-func (c *Conn) createTempAuthKey(ctx context.Context) error {
-	c.exchangeLock.Lock()
-	defer c.exchangeLock.Unlock()
-
-	c.logExchangeInit(ctx)
-	r, err := c.runExchange(ctx, exchange.ExchangeModeTemporary, c.tempKeyTTL)
-	if err != nil {
-		return err
-	}
-	c.observeExchangeTime(r.ServerTime)
-
-	expiresAt := r.ExpiresAt
-	if expiresAt == 0 {
-		// Defensive fallback if exchange result does not expose expiry.
-		expiresAt = c.clock.Now().Unix() + int64(c.tempKeyTTL)
-	}
-
-	c.sessionMux.Lock()
-	oldSession := c.sessionID
-	c.authKey = r.AuthKey
-	c.sessionID = r.SessionID
-	c.salt = r.ServerSalt
-	c.tempKeyExpiry = expiresAt
-	c.sessionMux.Unlock()
-
-	c.traceKey(WireKeyCreated, r.AuthKey, true)
-	c.traceSession(oldSession, r.SessionID)
-	return nil
-}
+// tglite: PFS removed, see UPSTREAM.md
 
 // observeExchangeTime updates the server time offset from the server_time of
 // a key exchange (unix seconds, zero if unknown), like Telegram Desktop does.

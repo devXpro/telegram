@@ -38,8 +38,5 @@ func TestSessionStateReuse(t *testing.T) {
 	require.False(t, third.reuseSession(ctx, other))
 	third.releaseSessionState()
 
-	// PFS connections never continue sessions.
-	require.True(t, state.TryAcquire())
-	pfs := New(nil, Options{PermKey: key, EnablePFS: true, SessionState: state})
-	require.False(t, pfs.reuseSession(ctx, key))
+	// tglite: PFS removed, see UPSTREAM.md
 }

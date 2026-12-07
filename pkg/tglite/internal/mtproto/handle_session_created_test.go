@@ -32,7 +32,7 @@ func TestConn_handleSessionCreated(t *testing.T) {
 			clock:      clock,
 			log:        log.For(logzap.New(zap.New(logger))),
 			gotSession: gotSession,
-			handler:    newTestHandler(),
+			handler:    nopHandler{}, // tglite: tg-dependent newTestHandler removed, see UPSTREAM.md
 		}
 
 		buf := bin.Buffer{}

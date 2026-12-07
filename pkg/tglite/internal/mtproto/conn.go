@@ -223,8 +223,7 @@ func New(dialer Dialer, opt Options) *Conn {
 		exchangeTimeout:   opt.ExchangeTimeout,
 		saltFetchInterval: opt.SaltFetchInterval,
 		getTimeout:        opt.RequestTimeout,
-		pfs:               opt.EnablePFS,
-		tempKeyTTL:        opt.TempKeyTTL,
+		// tglite: PFS removed, see UPSTREAM.md (pfs and tempKeyTTL stay zero)
 
 		wire: opt.WireTracer,
 	}
@@ -329,13 +328,7 @@ func (c *Conn) Run(ctx context.Context, f func(ctx context.Context) error) (rErr
 			return c.readLoop(ctx)
 		})
 		<-readStarted
-		if c.pfs {
-			// Bind is sent through regular RPC engine and must happen after read
-			// loop starts, otherwise response cannot be consumed.
-			if err := c.bindTempAuthKey(ctx); err != nil {
-				return errors.Wrap(err, "initial temp key bind")
-			}
-		}
+		// tglite: PFS removed, see UPSTREAM.md
 		if c.sessionContinued {
 			// No new_session_created for a continued session: report the
 			// session as handleSessionCreated would, so the handler sees
@@ -352,10 +345,7 @@ func (c *Conn) Run(ctx context.Context, f func(ctx context.Context) error) (rErr
 		}
 		// Enable HTTP long-polling if the transport is HTTP; no-op otherwise.
 		c.startHTTPWait()
-		if c.pfs {
-			// Renewal loop requests reconnect before temp key expiry.
-			g.Go("tempKeyRenewal", c.tempKeyRenewalLoop)
-		}
+		// tglite: PFS removed, see UPSTREAM.md
 		g.Go("userCallback", f)
 
 		// This goroutine watches what stops the connection from outside
