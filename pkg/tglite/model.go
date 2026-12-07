@@ -2,7 +2,6 @@ package tglite
 
 import (
 	"errors"
-	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -475,7 +474,7 @@ func unixTime(sec int) time.Time {
 
 // seconds turns a TL duration in seconds into a Duration; nonsense (negative, NaN, beyond a year) is zero.
 func seconds(s float64) time.Duration {
-	if !(s >= 0 && s <= 365*24*3600) || math.IsNaN(s) {
+	if !(s >= 0 && s <= 365*24*3600) { // NaN fails both
 		return 0
 	}
 	return time.Duration(s * float64(time.Second))
