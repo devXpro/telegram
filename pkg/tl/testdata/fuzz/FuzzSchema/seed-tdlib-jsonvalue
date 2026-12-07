@@ -1,0 +1,2 @@
+go test fuzz v1
+string("jsonNull#3f6d7b68 = JSONValue;\njsonBool#c7345e6a value:Bool = JSONValue;\nboolFalse#bc799737 = Bool;\nboolTrue#997275b5 = Bool;\njsonNumber#2be0dfa4 value:double = JSONValue;\njsonString#b71e767a value:string = JSONValue;\njsonArray#f7444763 value:Vector<JSONValue> = JSONValue;\njsonObject#99c1d49d value:Vector<JSONObjectValue> = JSONValue;\njsonObjectValue#c0de1bd9 key:string value:JSONValue = JSONObjectValue;\n")

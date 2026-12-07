@@ -1,0 +1,9 @@
+telegram_api.tl is copied byte for byte from TDLib (https://github.com/tdlib/td),
+commit 5d2c992b045cbe2cb17116b64d7dad36cadce16e (2026-11-10),
+path td/generate/scheme/telegram_api.tl. Its layer is 234 (MTPROTO_LAYER in
+td/telegram/Version.h at that commit).
+
+Copyright (c) 2014-2026 the TDLib authors. Distributed under the Boost Software
+License, Version 1.0: see LICENSE_1_0.txt next to this file.
+
+sha256 of telegram_api.tl: d0fac4a5a2e2a4ace78dafaed2416179db54362671dddefa370429e41cce69d5
