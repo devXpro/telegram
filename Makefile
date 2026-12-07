@@ -1,4 +1,4 @@
-.PHONY: test integration lint heavy vendor check
+.PHONY: test integration lint heavy vendor check fuzz build-budget
 
 # Unit tests: no Docker, no network (the real client against the in-memory Telegram of pkg/tglite/tglitetest).
 test:
@@ -24,3 +24,12 @@ vendor:
 # FAMILY_HUB is a family-hub checkout at the pinned commit or later.
 check:
 	go -C $(FAMILY_HUB) run ./cmd/hubctl module check $(CURDIR)
+
+# Fuzz targets of the codec and the client, FUZZTIME each (default 30s), as in CI. Crashers land in testdata/fuzz.
+fuzz:
+	.github/scripts/fuzz.sh ./pkg/tl
+	.github/scripts/fuzz.sh ./pkg/tglite
+
+# The module image build under the hub deployer's builder limits (2 GiB, 2 CPUs); fails above 1 GiB or 5 min. Docker.
+build-budget:
+	.github/scripts/build-budget.sh .
