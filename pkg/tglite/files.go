@@ -338,13 +338,14 @@ func extentOf(c sizeChoice) int {
 // declared one: nothing past it is asked for. A loc with Inline bytes is written without asking Telegram.
 //
 // When Telegram refuses the file reference (FILE_REFERENCE_*), Download calls refresh once for a new location of the
-// same file: the caller fetches the message again (Client.Messages) and builds the location anew. It then goes on
-// from where it stopped. A second refusal, or no refresh (nil), returns the *FileReferenceError.
+// same file: the caller fetches the message again (messages.getMessages or channels.getMessages) and builds the
+// location anew from its media. It then goes on from where it stopped. A second refusal, or no refresh (nil), returns
+// the *FileReferenceError.
 //
 // Errors besides the core's (ErrUnavailable, *FloodWaitError, ErrSessionRevoked, Telegram's *tgerr.Error):
 //
 //   - ErrTooBig: the file has more than maxBytes bytes, as declared (nothing is asked for) or as it comes;
-//   - ErrCDNRedirect: Telegram sent the file to a CDN;
+//   - ErrCDNRedirect: Telegram serves the file from a CDN;
 //   - ErrFileChanged: the refreshed location is another file;
 //   - w's error, and the refresh's.
 //
