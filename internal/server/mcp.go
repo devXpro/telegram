@@ -52,7 +52,7 @@ type mediaIn struct {
 
 type fileIn struct {
 	Name   string `json:"name" jsonschema:"the file name the recipient sees, e.g. list.pdf"`
-	MIME   string `json:"mime,omitempty" jsonschema:"its MIME type, e.g. application/pdf; the bytes decide when absent"`
+	MIME   string `json:"mime,omitempty" jsonschema:"its MIME type, e.g. application/pdf; the file goes out with the type its bytes show, and the draft warns when they say otherwise"`
 	Base64 string `json:"base64" jsonschema:"the file in standard base64, at most 700 KB before encoding"`
 	Photo  bool   `json:"photo,omitempty" jsonschema:"send a JPEG, PNG or WebP image as a photo rather than as a file"`
 }

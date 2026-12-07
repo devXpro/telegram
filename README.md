@@ -66,8 +66,9 @@ and thumbnails.
 
 - `photo_url` or `file_url`: an https link that Telegram itself fetches when the message goes out (the module fetches
   nothing);
-- `file`: a small file inline, `name`, `mime` (else the type its bytes show) and `base64`, at most 700 KB; `photo`
-  sends a JPEG, PNG or WebP image as a photo rather than as a file;
+- `file`: a small file inline, `name`, `mime` and `base64`, at most 700 KB; `photo` sends a JPEG, PNG or WebP image
+  as a photo rather than as a file. The file goes out with the type its bytes show (a declared text type refines text
+  bytes); when the declared type says otherwise, the draft shows both on a warning line;
 - `text_file`: a text the assistant wrote, `name`, `text` (at most 256 KB) and `mime` (default text/plain);
 - `media_ref`: the photo or file of a message (its media ref), sent again as a new message, without "Forwarded from".
 
@@ -75,6 +76,12 @@ With an attachment the text is its caption (at most 1024 characters). `link_prev
 preview of its link. The draft shows the attachment exactly: the link, or the file's name, type, size and the start of
 its SHA-256, or the message it comes from. An inline file stays with its draft, in memory, and goes up to Telegram
 only when the person said yes; the module checks that the SHA-256 of what went up is the draft's.
+
+What the person cannot see does not go out unseen: Unicode tag characters (U+E0000 to U+E007F) are refused in texts,
+captions and file names (`invisible_text`); any other invisible or direction-changing character (zero-width
+characters, LRM and RLM, the bidi embeddings, overrides and isolates, the BOM…) is shown in the draft as its code
+point, `⟦U+200B⟧`, with a warning line that counts them. A zero-width joiner inside an emoji sequence is part of the
+picture and stays as it is.
 
 Bigger files go through Telegram: put the file into Saved Messages in Telegram, then send it on by `media_ref`; or
 give an https link (`file_url`).

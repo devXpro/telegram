@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -67,13 +68,15 @@ const (
 
 // attachment is a draft's attachment as it goes out.
 type attachment struct {
-	kind  string
-	url   string // photo_url, file_url
-	name  string // file, text_file
-	mime  string
-	data  []byte // file, text_file: the bytes the person said yes to
-	sum   [sha256.Size]byte
-	photo bool // a file sent as a photo
+	kind string
+	url  string // photo_url, file_url
+	name string // file, text_file
+	mime string // what goes out: by the bytes
+	// declared is the type the assistant declared when the bytes say otherwise (the draft warns), else "".
+	declared string
+	data     []byte // file, text_file: the bytes the person said yes to
+	sum      [sha256.Size]byte
+	photo    bool // a file sent as a photo
 	// src is the message whose media a media_ref sends again, and what it showed at the draft.
 	src source
 }
@@ -144,24 +147,48 @@ func checkFile(f *InlineFile) (*attachment, error) {
 			maxInlineFile>>10)}
 	}
 	sniffed := tglite.Sniff(data)
-	mime := f.MIME
-	if mime == "" {
-		mime = sniffed
-	}
-	if err := checkNameAndMIME(f.Name, mime); err != nil {
+	declared := strings.ToLower(f.MIME)
+	if err := checkNameAndMIME(f.Name, cmp.Or(declared, sniffed)); err != nil {
 		return nil, err
 	}
-	a := &attachment{kind: attachFile, name: f.Name, mime: strings.ToLower(mime), data: data, sum: sha256.Sum256(data),
-		photo: f.Photo}
+	a := &attachment{kind: attachFile, name: f.Name, data: data, sum: sha256.Sum256(data), photo: f.Photo}
+	a.mime, a.declared = typeOf(declared, sniffed)
 	if f.Photo {
 		switch sniffed {
 		case "image/jpeg", "image/png", "image/webp":
-			a.mime = sniffed
 		default:
 			return nil, badAttach("A file sent as a photo is a JPEG, PNG or WebP image; this one is " + sniffed + ".")
 		}
 	}
 	return a, nil
+}
+
+// typeOf is the type a file goes out with, by its bytes (sniffed), not by what the assistant declared: the declared
+// type only refines a text (text/csv for text/plain bytes). When the declared type says something else than the
+// bytes, it is returned as mismatch for the draft's warning; an undeclared or application/octet-stream type is no
+// mismatch.
+func typeOf(declared, sniffed string) (mime, mismatch string) {
+	switch {
+	case declared == "", declared == sniffed, declared == "application/octet-stream":
+		return sniffed, ""
+	case sniffed == "text/plain" && (strings.HasPrefix(declared, "text/") || textTypes[declared]):
+		return declared, ""
+	}
+	return sniffed, declared
+}
+
+// warnings are the draft's warning lines about the attachment: a declared type its bytes contradict, invisible
+// characters in a file's name.
+func (a *attachment) warnings() string {
+	var b strings.Builder
+	if a.declared != "" {
+		fmt.Fprintf(&b, "Warning: the file is declared as %s, but its bytes are %s: it goes out as %s. Ask the "+
+			"person whether this is the file they mean.\n", strconv.Quote(a.declared), a.mime, a.mime)
+	}
+	if a.name != "" {
+		b.WriteString(hiddenWarning("the file name", a.name))
+	}
+	return b.String()
 }
 
 func checkTextFile(f *TextFile) (*attachment, error) {
@@ -172,21 +199,25 @@ func checkTextFile(f *TextFile) (*attachment, error) {
 		return nil, &Error{Code: "too_big", Words: fmt.Sprintf("A text file has at most %d KB.", maxTextFile>>10)}
 	case !utf8.ValidString(f.Text):
 		return nil, badAttach("The text file is not UTF-8.")
+	case hasTags(f.Text):
+		return nil, tagsRefused("The text file")
 	}
-	mime := f.MIME
-	if mime == "" {
-		mime = "text/plain"
-	}
-	if err := checkNameAndMIME(f.Name, mime); err != nil {
+	declared := strings.ToLower(cmp.Or(f.MIME, "text/plain"))
+	if err := checkNameAndMIME(f.Name, declared); err != nil {
 		return nil, err
 	}
 	data := []byte(f.Text)
-	return &attachment{kind: attachTextFile, name: f.Name, mime: strings.ToLower(mime), data: data,
-		sum: sha256.Sum256(data)}, nil
+	a := &attachment{kind: attachTextFile, name: f.Name, data: data, sum: sha256.Sum256(data)}
+	a.mime, a.declared = typeOf(declared, tglite.Sniff(data))
+	return a, nil
 }
 
-// checkNameAndMIME checks a file name and MIME type by the rules the client sends them with.
+// checkNameAndMIME checks a file name and MIME type by the rules the client sends them with; a name may not hide
+// text in Unicode tag characters.
 func checkNameAndMIME(name, mime string) error {
+	if hasTags(name) {
+		return tagsRefused("The file name")
+	}
 	if _, err := tglite.InputMediaUploadedDocument(tl.Obj("inputFile"), name, mime); err != nil {
 		return badAttach("A file needs a name (no path, no control characters, at most 255 bytes) and a MIME type " +
 			"like text/csv: " + err.Error())
@@ -225,7 +256,7 @@ func (a *attachment) describe() string {
 		case a.kind == attachTextFile:
 			what = "the text file"
 		}
-		out := fmt.Sprintf("%s %s (%s, %d bytes, SHA-256 %s…)", what, strconv.Quote(a.name), a.mime, len(a.data),
+		out := fmt.Sprintf("%s %s (%s, %d bytes, SHA-256 %s…)", what, strconv.Quote(reveal(a.name)), a.mime, len(a.data),
 			hex.EncodeToString(a.sum[:8]))
 		if a.photo {
 			out += ", sent as a photo"

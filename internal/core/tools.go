@@ -235,6 +235,8 @@ func (s *Service) Prepare(ctx context.Context, c Caller, in Draft) (string, erro
 		return "", &Error{Code: "too_long", Words: fmt.Sprintf("%s has at most %d characters.", what, limit)}
 	case in.ReplyTo < 0:
 		return "", &Error{Code: "bad_reply", Words: "reply_to is a message id from telegram_read."}
+	case hasTags(text):
+		return "", tagsRefused("The text")
 	}
 	att, err := s.checkAttach(in.Attach)
 	if err != nil {
@@ -303,17 +305,20 @@ func (s *Service) draftText(d *draft) string {
 	}
 	if d.att != nil {
 		b.WriteString("Attachment: " + d.att.describe() + "\n")
+		b.WriteString(d.att.warnings())
 		if d.text == "" {
 			b.WriteString("Text: none, the attachment goes without a caption\n\n")
 		} else {
-			b.WriteString("Text (the caption):\n" + d.text + "\n\n")
+			b.WriteString(hiddenWarning("the caption", d.text))
+			b.WriteString("Text (the caption):\n" + reveal(d.text) + "\n\n")
 		}
 		fmt.Fprintf(&b, "Show the person this recipient, text and attachment exactly, and call "+
 			"telegram_send_prepared with draft %s only after they say yes. The draft expires in %d minutes.", d.id,
 			int(s.cfg.DraftTTL.Minutes()))
 		return b.String()
 	}
-	b.WriteString("Text:\n" + d.text + "\n\n")
+	b.WriteString(hiddenWarning("the text", d.text))
+	b.WriteString("Text:\n" + reveal(d.text) + "\n\n")
 	fmt.Fprintf(&b, "Show the person this recipient and text exactly, and call telegram_send_prepared with draft "+
 		"%s only after they say yes. The draft expires in %d minutes.", d.id, int(s.cfg.DraftTTL.Minutes()))
 	return b.String()
