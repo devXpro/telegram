@@ -5,9 +5,9 @@ contract: 1
 id: telegram
 name: Telegram
 description: >-
-  Your own Telegram account in your assistant: read your chats, groups and channels, search them, and send a
-  message you prepared and said yes to. Each person connects and sees only their own Telegram.
-version: "1.0.0"
+  Your own Telegram account in your assistant: read and search your chats, open their photos and files, and
+  send what you prepared and said yes to. Each person sees only their own Telegram.
+version: "1.1.0"
 http:
   port: 8080
   health: /healthz
@@ -19,15 +19,19 @@ tools:
     access: read
   - name: telegram_read
     title: Read a Telegram chat
-    description: A chat's messages; reading does not mark them read.
+    description: A chat's messages, with their photos and files; reading does not mark them read.
     access: read
   - name: telegram_search
     title: Search Telegram messages
     description: In one chat or in all of them.
     access: read
+  - name: telegram_media
+    title: Open a Telegram photo or file
+    description: A message's photo, an image, a thumbnail or a text file; protected media is refused.
+    access: read
   - name: telegram_prepare_message
     title: Prepare a Telegram message
-    description: A draft into an existing chat; nothing is sent.
+    description: A draft into an existing chat, with an attachment or not; nothing is sent.
     access: write
   - name: telegram_send_prepared
     title: Send a prepared Telegram message

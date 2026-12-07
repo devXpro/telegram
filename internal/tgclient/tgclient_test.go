@@ -3,24 +3,18 @@ package tgclient_test
 import (
 	"context"
 	"errors"
-	"net"
-	"strconv"
 	"testing"
 	"time"
 
-	"github.com/gotd/td/session"
-	"github.com/gotd/td/telegram"
-	"github.com/gotd/td/telegram/auth"
-	"github.com/gotd/td/telegram/dcs"
-	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
-	"github.com/gotd/td/transport"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
 	"github.com/devXpro/telegram/internal/testlog"
 	"github.com/devXpro/telegram/internal/tgclient"
-	"github.com/devXpro/telegram/internal/tgfake"
+	"github.com/devXpro/telegram/pkg/tglite"
+	"github.com/devXpro/telegram/pkg/tglite/tglitetest"
+	"github.com/devXpro/telegram/pkg/tl"
 )
 
 const (
@@ -29,23 +23,16 @@ const (
 	password = "pw-marker-correct-horse" //nolint:gosec // G101: a test marker, not a credential
 )
 
-// served starts the fake behind gotd's in-process MTProto cluster for the test.
-func served(t *testing.T) (*tgfake.Telegram, func(*telegram.Options)) {
+// dialer is the module's dialer, its clients pointed at fake.
+func dialer(t *testing.T, fake *tglitetest.Telegram, log *zap.Logger) *tgclient.TgliteDialer {
 	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	fake := tgfake.New()
-	s, opts, err := fake.Serve(ctx)
+	d, err := tgclient.New(tgclient.Config{AppID: 4242, AppHash: appHash, Version: "1.2.3", Log: log,
+		Options: func(cfg *tglite.Config) { fake.Configure(cfg) }})
 	require.NoError(t, err)
-	t.Cleanup(func() { require.Zero(t, s.Refused(), "a client dialed off the loopback interface") })
-	return fake, opts
-}
-
-func dialer(t *testing.T, opts func(*telegram.Options), log *zap.Logger, ready time.Duration) *tgclient.GotdDialer {
-	t.Helper()
-	d, err := tgclient.New(tgclient.Config{AppID: 4242, AppHash: appHash, Version: "test", Log: log, ReadyTimeout: ready,
-		Options: opts})
-	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, fake.Err(), "the fake's own faults")
+		require.Zero(t, fake.Refused(), "a client dialed off the fake's DCs")
+	})
 	return d
 }
 
@@ -62,65 +49,76 @@ func TestNewNeedsTheApp(t *testing.T) {
 	require.Error(t, err)
 }
 
+// TestDeviceIsHonest: Telegram's Devices list shows "Family Hub", Linux, the module's version, and no official app's
+// language pack.
 func TestDeviceIsHonest(t *testing.T) {
 	d := tgclient.Device("1.2.3")
-	require.Equal(t, "Family Hub", d.DeviceModel)
-	require.Equal(t, "Linux", d.SystemVersion)
-	require.Equal(t, "1.2.3", d.AppVersion)
-	require.Empty(t, d.LangPack, "never an official client's language pack")
+	require.Equal(t, tglite.Device{Model: "Family Hub", System: "Linux", AppVersion: "1.2.3", LangCode: "en"}, d)
+
+	fake := tglitetest.New()
+	fake.AddAccount(phone, "Test", "Person", "")
+	c, err := dialer(t, fake, zap.NewNop()).Dial(testCtx(t), &tglite.MemoryStore{})
+	require.NoError(t, err)
+	defer c.Close()
+	_, err = c.SendCode(testCtx(t), phone)
+	require.NoError(t, err)
+	inits := fake.Inits()
+	require.NotEmpty(t, inits)
+	for _, in := range inits {
+		require.Equal(t, tglitetest.Init{Layer: in.Layer, APIID: 4242, Model: "Family Hub", System: "Linux",
+			AppVersion: "1.2.3", LangCode: "en"}, in)
+	}
 }
 
-// TestLoginAcrossDCsWithPassword runs the module's login calls with the real gotd client over MTProto: the code is
-// asked on DC 2, Telegram answers PHONE_MIGRATE_1, gotd moves to DC 1 and the login completes there with the cloud
-// password, checked by SRP. The stored session then serves a new client, and LogOut ends the authorization and
-// wipes the session.
+// TestLoginAcrossDCsWithPassword runs the module's login calls with the real client over MTProto: the code is asked
+// on DC 2, Telegram answers PHONE_MIGRATE_1, the client moves to DC 1 and the login completes there with the cloud
+// password, checked by SRP. The stored session then serves a new client, and LogOut ends the authorization.
 func TestLoginAcrossDCsWithPassword(t *testing.T) {
-	fake, opts := served(t)
+	fake := tglitetest.New()
 	a := fake.AddAccount(phone, "Test", "Person", password)
 	fake.SetDC(a, 1)
 	log, logs := testlog.New()
-	d := dialer(t, opts, log, 20*time.Second)
+	d := dialer(t, fake, log)
 	ctx := testCtx(t)
 
-	storage := &session.StorageMemory{}
-	c, err := d.Dial(ctx, storage)
+	store := &tglite.MemoryStore{}
+	c, err := d.Dial(ctx, store)
 	require.NoError(t, err)
-	sent, err := c.Auth().SendCode(ctx, phone, auth.SendCodeOptions{})
+	sent, err := c.SendCode(ctx, phone)
 	require.NoError(t, err)
-	hash := sent.(*tg.AuthSentCode).PhoneCodeHash
 	code := fake.Code(phone)
 
-	_, err = c.Auth().SignIn(ctx, phone, "00000", hash)
-	require.True(t, tg.IsPhoneCodeInvalid(err), "%v", err)
-	_, err = c.Auth().SignIn(ctx, phone, code, hash)
-	require.ErrorIs(t, err, auth.ErrPasswordAuthNeeded)
-	_, err = c.Auth().PasswordWith(ctx, auth.PasswordHashFor([]byte("not the password")))
-	require.ErrorIs(t, err, auth.ErrPasswordInvalid)
-	authz, err := c.Auth().PasswordWith(ctx, auth.PasswordHashFor([]byte(password)))
+	_, err = c.SignIn(ctx, phone, sent, "00000")
+	require.ErrorIs(t, err, tglite.ErrCodeInvalid)
+	_, err = c.SignIn(ctx, phone, sent, code)
+	require.ErrorIs(t, err, tglite.ErrPasswordNeeded)
+	_, err = c.CheckPassword(ctx, []byte("not the password"))
+	require.ErrorIs(t, err, tglite.ErrPasswordInvalid)
+	pw := []byte(password)
+	me, err := c.CheckPassword(ctx, pw)
 	require.NoError(t, err)
-	require.Equal(t, a.User.ID, authz.User.(*tg.User).ID)
+	require.Equal(t, make([]byte, len(password)), pw, "the password is wiped")
+	require.Equal(t, a.User.ID, me.ID)
 	require.Equal(t, 1, fake.Authorizations(a))
-
-	data, err := (&session.Loader{Storage: storage}).Load(ctx)
-	require.NoError(t, err)
-	require.Equal(t, 1, data.DC, "the session follows the account to its DC")
 	c.Close()
 	select {
 	case <-c.Done():
 	default:
 		t.Fatal("Close returned before the client stopped")
 	}
+	s, err := store.Load(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 1, s.HomeDC, "the session follows the account to its DC")
+	require.Equal(t, a.User.ID, s.UserID)
 
 	// A new client with the stored session is authorized.
-	c, err = d.Dial(ctx, storage)
+	c, err = d.Dial(ctx, store)
 	require.NoError(t, err)
-	_, err = c.API().MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{OffsetPeer: &tg.InputPeerEmpty{}, Limit: 10})
+	_, err = c.InvokeCall(ctx, tglite.Call{}, "messages.getDialogs", tl.F("offset_date", 0), tl.F("offset_id", 0),
+		tl.F("offset_peer", tl.Obj("inputPeerEmpty")), tl.F("limit", 10), tl.F("hash", int64(0)))
 	require.NoError(t, err)
-
 	require.NoError(t, c.LogOut(ctx))
 	require.Zero(t, fake.Authorizations(a))
-	_, err = storage.LoadSession(ctx)
-	require.ErrorIs(t, err, session.ErrNotFound, "LogOut wipes the stored session")
 	c.Close()
 
 	out := logs.String()
@@ -130,111 +128,79 @@ func TestLoginAcrossDCsWithPassword(t *testing.T) {
 	for _, number := range []string{code, "9996620001", "99966 2 0001"} {
 		require.False(t, testlog.HasNumber(out, number), "%s in the logs", number)
 	}
-	require.NotContains(t, out, `"level":"debug"`, "gotd logs at Info and up only")
 }
 
-// TestAuthLostStopsTheClient: a session ended from another device stops the client.
-func TestAuthLostStopsTheClient(t *testing.T) {
-	fake, opts := served(t)
-	a := fake.AddAccount(phone, "Test", "Person", "")
-	d := dialer(t, opts, zap.NewNop(), 20*time.Second)
-	ctx := testCtx(t)
-
-	c, err := d.Dial(ctx, &session.StorageMemory{})
-	require.NoError(t, err)
-	defer c.Close()
-	sent, err := c.Auth().SendCode(ctx, phone, auth.SendCodeOptions{})
-	require.NoError(t, err)
-	_, err = c.Auth().SignIn(ctx, phone, fake.Code(phone), sent.(*tg.AuthSentCode).PhoneCodeHash)
-	require.NoError(t, err)
-
-	fake.Revoke(a)
-	_, err = c.API().MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{OffsetPeer: &tg.InputPeerEmpty{}, Limit: 10})
-	require.True(t, telegram.IsAuthLost(err), "%v", err)
-	select {
-	case <-c.Done():
-	case <-time.After(10 * time.Second):
-		t.Fatal("the client kept running after its authorization was lost")
-	}
-}
-
-// closedPort is a loopback port nobody listens on.
-func closedPort(t *testing.T) int {
-	l, err := net.Listen("tcp4", "127.0.0.1:0")
-	require.NoError(t, err)
-	port := l.Addr().(*net.TCPAddr).Port
-	require.NoError(t, l.Close())
-	return port
-}
-
-func unreachable(t *testing.T) func(*telegram.Options) {
-	port := closedPort(t)
-	return func(o *telegram.Options) {
-		o.DC = 2
-		o.DCList = dcs.List{Options: []tg.DCOption{{ID: 2, IPAddress: "127.0.0.1", Port: port}}}
-		o.Resolver = dcs.Plain(dcs.PlainOptions{Protocol: transport.Intermediate, Dial: func(ctx context.Context,
-			network, addr string,
-		) (net.Conn, error) {
-			if addr != "127.0.0.1:"+strconv.Itoa(port) {
-				return nil, errors.New("only the closed loopback port")
-			}
-			var dd net.Dialer
-			return dd.DialContext(ctx, network, addr)
-		}})
-	}
-}
-
-func TestDialGivesUpInTime(t *testing.T) {
-	d := dialer(t, unreachable(t), zap.NewNop(), 300*time.Millisecond)
-	start := time.Now()
-	_, err := d.Dial(testCtx(t), &session.StorageMemory{})
-	require.ErrorIs(t, err, tgclient.ErrNotReady)
-	require.Less(t, time.Since(start), 5*time.Second)
-}
-
-func TestDialFollowsItsContext(t *testing.T) {
-	d := dialer(t, unreachable(t), zap.NewNop(), time.Minute)
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
-	_, err := d.Dial(ctx, &session.StorageMemory{})
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-}
-
-// TestFloodWait: a short FLOOD_WAIT on an API request is waited out and the request repeated once; on a login request
-// it goes back to the caller as is, so a login code is never asked twice behind the person's back.
-func TestFloodWait(t *testing.T) {
-	fake, opts := served(t)
+// TestNotReached: a request that could not open a connection carries ErrNotReached; one Telegram refused does not.
+func TestNotReached(t *testing.T) {
+	fake := tglitetest.New()
 	fake.AddAccount(phone, "Test", "Person", "")
-	d := dialer(t, opts, zap.NewNop(), 20*time.Second)
-	ctx := testCtx(t)
-
-	c, err := d.Dial(ctx, &session.StorageMemory{})
+	c, err := dialer(t, fake, zap.NewNop()).Dial(testCtx(t), &tglite.MemoryStore{})
 	require.NoError(t, err)
 	defer c.Close()
+
+	fake.SetUnreachable(true)
+	_, err = c.SendCode(testCtx(t), phone)
+	require.ErrorIs(t, err, tglite.ErrUnavailable)
+	require.ErrorIs(t, err, tgclient.ErrNotReached)
+	require.Zero(t, fake.Called("auth.sendCode"))
+
+	fake.SetUnreachable(false)
+	_, err = c.SendCode(testCtx(t), "+99966 2 9999")
+	require.ErrorIs(t, err, tglite.ErrPhoneInvalid)
+	require.False(t, errors.Is(err, tgclient.ErrNotReached))
+}
+
+// TestFloodWait: a FLOOD_WAIT up to MaxFloodWait on an API request is waited out and the request repeated once; a
+// longer one goes back to the caller; on a login request any goes back as is, so a login code is never asked twice
+// behind the person's back.
+func TestFloodWait(t *testing.T) {
+	fake := tglitetest.New()
+	fake.AddAccount(phone, "Test", "Person", "")
+	c, err := dialer(t, fake, zap.NewNop()).Dial(testCtx(t), &tglite.MemoryStore{})
+	require.NoError(t, err)
+	defer c.Close()
+	ctx := testCtx(t)
 
 	fake.Fail("auth.sendCode", tgerr.New(420, "FLOOD_WAIT_3"))
-	_, err = c.Auth().SendCode(ctx, phone, auth.SendCodeOptions{})
-	wait, ok := tgerr.AsFloodWait(err)
-	require.True(t, ok, "%v", err)
-	require.Equal(t, 3*time.Second, wait)
+	_, err = c.SendCode(ctx, phone)
+	var flood *tglite.FloodWaitError
+	require.ErrorAs(t, err, &flood)
+	require.Equal(t, 3*time.Second, flood.Wait)
 	require.Equal(t, 1, fake.Called("auth.sendCode"), "the login request is not repeated")
 
-	sent, err := c.Auth().SendCode(ctx, phone, auth.SendCodeOptions{})
+	sent, err := c.SendCode(ctx, phone)
 	require.NoError(t, err)
-	_, err = c.Auth().SignIn(ctx, phone, fake.Code(phone), sent.(*tg.AuthSentCode).PhoneCodeHash)
+	_, err = c.SignIn(ctx, phone, sent, fake.Code(phone))
 	require.NoError(t, err)
 
+	dialogs := func() error {
+		_, err := c.InvokeCall(ctx, tglite.Call{}, "messages.getDialogs", tl.F("offset_date", 0),
+			tl.F("offset_id", 0), tl.F("offset_peer", tl.Obj("inputPeerEmpty")), tl.F("limit", 10),
+			tl.F("hash", int64(0)))
+		return err
+	}
 	fake.Fail("messages.getDialogs", tgerr.New(420, "FLOOD_WAIT_1"))
 	start := time.Now()
-	_, err = c.API().MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{OffsetPeer: &tg.InputPeerEmpty{}, Limit: 10})
-	require.NoError(t, err)
+	require.NoError(t, dialogs())
 	require.Equal(t, 2, fake.Called("messages.getDialogs"), "waited out and repeated once")
 	require.GreaterOrEqual(t, time.Since(start), time.Second)
 
-	fake.Fail("messages.getDialogs", tgerr.New(420, "FLOOD_WAIT_60"))
-	_, err = c.API().MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{OffsetPeer: &tg.InputPeerEmpty{}, Limit: 10})
-	wait, ok = tgerr.AsFloodWait(err)
-	require.True(t, ok, "a long wait goes back to the caller: %v", err)
-	require.Equal(t, time.Minute, wait)
+	fake.Fail("messages.getDialogs", tgerr.New(420, "FLOOD_WAIT_16"))
+	require.ErrorAs(t, dialogs(), &flood, "a wait beyond MaxFloodWait goes back to the caller")
+	require.Equal(t, 16*time.Second, flood.Wait)
 	require.Equal(t, 3, fake.Called("messages.getDialogs"))
+}
+
+// TestDialFollowsItsContext: a start that its context ends stops the client it began, or hands it over running.
+func TestDialFollowsItsContext(t *testing.T) {
+	fake := tglitetest.New()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	c, err := dialer(t, fake, zap.NewNop()).Dial(ctx, &tglite.MemoryStore{})
+	if err != nil {
+		require.ErrorIs(t, err, context.Canceled)
+		return
+	}
+	c.Close()
+	<-c.Done()
 }

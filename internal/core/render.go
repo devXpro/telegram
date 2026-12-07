@@ -8,8 +8,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/gotd/td/telegram/message/peer"
-	"github.com/gotd/td/tg"
+	"github.com/devXpro/telegram/pkg/tglite"
 )
 
 // oneLine makes a name written by others (a user's or a chat's name, a forward's author) safe for one line of an
@@ -36,7 +35,7 @@ func oneLine(s string) string {
 }
 
 // userName is how a user is named in answers.
-func userName(u *tg.User) string {
+func userName(u *tglite.User) string {
 	n := strings.TrimSpace(oneLine(u.FirstName + " " + u.LastName))
 	switch {
 	case n != "":
@@ -50,52 +49,39 @@ func userName(u *tg.User) string {
 }
 
 // peerName names a peer from the entities of an answer: "You" for the person.
-func peerName(ent peer.Entities, p tg.PeerClass, me self) string {
-	switch p := p.(type) {
-	case *tg.PeerUser:
-		if p.UserID == me.ID {
+func peerName(ent tglite.Entities, p tglite.Peer, me self) string {
+	switch p.Kind {
+	case tglite.PeerUser:
+		if p.ID == me.ID {
 			return "You"
 		}
-		if u, ok := ent.User(p.UserID); ok {
+		if u, ok := ent.User(p.ID); ok {
 			return userName(u)
 		}
-		return "user " + strconv.FormatInt(p.UserID, 10)
-	case *tg.PeerChat:
-		if ch, ok := ent.Chat(p.ChatID); ok {
+		return "user " + strconv.FormatInt(p.ID, 10)
+	case tglite.PeerChat:
+		if ch, ok := ent.Chat(p.ID); ok {
 			return oneLine(ch.Title)
 		}
-		return "group " + strconv.FormatInt(p.ChatID, 10)
-	case *tg.PeerChannel:
-		if ch, ok := ent.Channel(p.ChannelID); ok {
+		return "group " + strconv.FormatInt(p.ID, 10)
+	case tglite.PeerChannel:
+		if ch, ok := ent.Channel(p.ID); ok {
 			return oneLine(ch.Title)
 		}
-		return "channel " + strconv.FormatInt(p.ChannelID, 10)
+		return "channel " + strconv.FormatInt(p.ID, 10)
 	}
 	return "someone"
 }
 
-// refOf is the ref of a peer: u<id>, g<id> or c<id>.
-func refOf(p tg.PeerClass) string {
-	switch p := p.(type) {
-	case *tg.PeerUser:
-		return "u" + strconv.FormatInt(p.UserID, 10)
-	case *tg.PeerChat:
-		return "g" + strconv.FormatInt(p.ChatID, 10)
-	case *tg.PeerChannel:
-		return "c" + strconv.FormatInt(p.ChannelID, 10)
-	}
-	return ""
-}
-
 // isMe reports whether p is the person's own account.
-func isMe(p tg.PeerClass, me self) bool {
-	u, ok := p.(*tg.PeerUser)
-	return ok && u.UserID == me.ID
-}
+func isMe(p tglite.Peer, me self) bool { return p.Kind == tglite.PeerUser && p.ID == me.ID }
 
 // clock is a message time in Europe/Warsaw.
-func (s *Service) clock(unix int) string {
-	return time.Unix(int64(unix), 0).In(s.warsaw).Format("2006-01-02 15:04")
+func (s *Service) clock(t time.Time) string {
+	if t.IsZero() {
+		t = time.Unix(0, 0)
+	}
+	return t.In(s.warsaw).Format("2006-01-02 15:04")
 }
 
 // message is one message in the JSON answers. Its strings, but the time, the refs and the kinds, are written by
@@ -123,88 +109,67 @@ type chatRef struct {
 	Title string `json:"title"`
 }
 
-// media is a message's media in the answers.
+// media is a message's media in the answers. The fields of v1.0.0 (type, name, question, answers) keep their order;
+// the file fields are there only for media with a file, so the other media answer as before.
 type media struct {
 	// Type is photo, voice, video_message, video, audio, sticker, gif, file, location, place, contact, poll, dice,
 	// story or other.
-	Type     string   `json:"type"`
-	Name     string   `json:"name,omitempty"`     // a file's name, a place's title, a contact's name, a sticker's emoji
-	Question string   `json:"question,omitempty"` // a poll's question
-	Answers  []string `json:"answers,omitempty"`  // a poll's answers
+	Type string `json:"type"`
+	// Ref names the media for telegram_media and for an attachment that sends it again (media_ref): a photo or a
+	// document. Opaque to the assistant.
+	Ref string `json:"ref,omitempty"`
+	// Name is a file's name, a place's title, a contact's name or a sticker's emoji.
+	Name string `json:"name,omitempty"`
+	// MIME, Size (bytes), W and H (pixels) are what the media declares; HasThumb says it has a thumbnail; Protected
+	// says its chat or message restricts saving content, so it cannot be downloaded or sent again.
+	MIME      string   `json:"mime,omitempty"`
+	Size      int64    `json:"size,omitempty"`
+	W         int      `json:"w,omitempty"`
+	H         int      `json:"h,omitempty"`
+	HasThumb  bool     `json:"has_thumb,omitempty"`
+	Protected bool     `json:"protected,omitempty"`
+	Question  string   `json:"question,omitempty"` // a poll's question
+	Answers   []string `json:"answers,omitempty"`  // a poll's answers
 }
 
 // mediaOf is a message's media; nil for none and for a link preview (the link is in the text).
-func mediaOf(m tg.MessageMediaClass) *media {
-	switch m := m.(type) {
-	case nil, *tg.MessageMediaEmpty, *tg.MessageMediaWebPage:
+func mediaOf(m tglite.Message) *media {
+	md := m.Media
+	if md == nil || md.Kind == tglite.MediaWebPage {
 		return nil
-	case *tg.MessageMediaPhoto:
-		return &media{Type: "photo"}
-	case *tg.MessageMediaDocument:
-		return documentMedia(m)
-	case *tg.MessageMediaGeo, *tg.MessageMediaGeoLive:
-		return &media{Type: "location"}
-	case *tg.MessageMediaVenue:
-		return &media{Type: "place", Name: m.Title}
-	case *tg.MessageMediaContact:
-		return &media{Type: "contact", Name: strings.TrimSpace(m.FirstName + " " + m.LastName)}
-	case *tg.MessageMediaPoll:
-		p := &media{Type: "poll", Question: m.Poll.Question.Text}
-		for _, a := range m.Poll.Answers {
-			p.Answers = append(p.Answers, a.GetText().Text)
+	}
+	out := &media{Type: string(md.Kind)}
+	switch md.Kind {
+	case tglite.MediaOther, tglite.MediaUnsupported:
+		out.Type = "other"
+	case tglite.MediaFile:
+		out.Name = md.FileName
+	case tglite.MediaSticker:
+		out.Name = md.Emoji
+	case tglite.MediaVenue:
+		if md.Venue != nil {
+			out.Name = md.Venue.Title
 		}
-		return p
-	case *tg.MessageMediaDice:
-		return &media{Type: "dice"}
-	case *tg.MessageMediaStory:
-		return &media{Type: "story"}
-	}
-	return &media{Type: "other"}
-}
-
-func documentMedia(m *tg.MessageMediaDocument) *media {
-	doc, ok := m.Document.(*tg.Document)
-	switch {
-	case m.Voice:
-		return &media{Type: "voice"}
-	case m.Round:
-		return &media{Type: "video_message"}
-	case !ok:
-		return &media{Type: "file"}
-	}
-	name, kind := "", "file"
-	for _, a := range doc.Attributes {
-		switch a := a.(type) {
-		case *tg.DocumentAttributeAudio:
-			kind = "audio"
-			if a.Voice {
-				return &media{Type: "voice"}
-			}
-		case *tg.DocumentAttributeVideo:
-			kind = "video"
-			if a.RoundMessage {
-				return &media{Type: "video_message"}
-			}
-		case *tg.DocumentAttributeSticker:
-			return &media{Type: "sticker", Name: a.Alt}
-		case *tg.DocumentAttributeAnimated:
-			return &media{Type: "gif"}
-		case *tg.DocumentAttributeFilename:
-			name = a.FileName
+	case tglite.MediaContact:
+		if c := md.Contact; c != nil {
+			out.Name = strings.TrimSpace(c.FirstName + " " + c.LastName)
+		}
+	case tglite.MediaPoll:
+		if p := md.Poll; p != nil {
+			out.Question, out.Answers = p.Question, p.Answers
 		}
 	}
-	if m.Video {
-		kind = "video"
+	if md.Raw != nil && !m.Peer.IsZero() {
+		out.Ref = mediaRef(m.Peer.Ref(), m.ID)
+		out.MIME, out.Size, out.W, out.H = md.MIME, md.Size, md.W, md.H
+		out.HasThumb, out.Protected = md.HasThumb, md.Protected
 	}
-	if kind == "file" {
-		return &media{Type: kind, Name: name}
-	}
-	return &media{Type: kind}
+	return out
 }
 
 // actionName names a service message's action: "messageActionChatAddUser" is "chat add user".
-func actionName(a tg.MessageActionClass) string {
-	name := strings.TrimPrefix(a.TypeName(), "messageAction")
+func actionName(tlName string) string {
+	name := strings.TrimPrefix(tlName, "messageAction")
 	var b strings.Builder
 	for i, r := range name {
 		if unicode.IsUpper(r) && i > 0 {
@@ -226,44 +191,44 @@ func clip(text string, n int) string {
 }
 
 // from sets who wrote a message: the person (from_me), or a user, group or channel by name and ref.
-func (m *message) from(p tg.PeerClass, ent peer.Entities, me self) {
+func (m *message) from(p tglite.Peer, ent tglite.Entities, me self) {
 	if isMe(p, me) {
 		m.FromMe = true
 		return
 	}
-	m.From, m.FromRef = peerName(ent, p, me), refOf(p)
+	m.From, m.FromRef = peerName(ent, p, me), p.Ref()
 }
 
 // message makes the answer form of one message; false for an empty one.
-func (s *Service) message(msg tg.MessageClass, ent peer.Entities, me self) (message, bool) {
-	switch m := msg.(type) {
-	case *tg.Message:
-		out := message{ID: m.ID, Time: s.clock(m.Date), Text: m.Message, Media: mediaOf(m.Media), Edited: m.EditDate != 0}
+func (s *Service) message(m tglite.Message, ent tglite.Entities, me self) (message, bool) {
+	switch m.Kind {
+	case tglite.MessageRegular:
+		out := message{ID: m.ID, Time: s.clock(m.Date), Text: m.Text, Media: mediaOf(m), Edited: !m.EditDate.IsZero()}
 		switch {
 		case m.Out:
 			out.FromMe = true
-		case m.FromID != nil:
-			out.from(m.FromID, ent, me)
+		case m.From != nil:
+			out.from(*m.From, ent, me)
 		default: // a private chat's other side, or a channel's post
-			out.from(m.PeerID, ent, me)
+			out.from(m.Peer, ent, me)
 		}
-		if fwd, ok := m.GetFwdFrom(); ok {
+		if fwd := m.Forward; fwd != nil {
 			out.Forwarded = oneLine(fwd.FromName)
-			if fwd.FromID != nil {
-				out.Forwarded = peerName(ent, fwd.FromID, me)
+			if fwd.From != nil {
+				out.Forwarded = peerName(ent, *fwd.From, me)
 			}
 			if out.Forwarded == "" {
 				out.Forwarded = "someone"
 			}
 		}
-		if h, ok := m.ReplyTo.(*tg.MessageReplyHeader); ok && h.ReplyToMsgID != 0 {
-			out.ReplyTo = h.ReplyToMsgID
+		if m.ReplyTo != nil && m.ReplyTo.MsgID != 0 {
+			out.ReplyTo = m.ReplyTo.MsgID
 		}
 		return out, true
-	case *tg.MessageService:
+	case tglite.MessageService:
 		out := message{ID: m.ID, Time: s.clock(m.Date), Action: actionName(m.Action)}
-		if m.FromID != nil {
-			out.from(m.FromID, ent, me)
+		if m.From != nil {
+			out.from(*m.From, ent, me)
 		}
 		return out, true
 	}

@@ -1,7 +1,6 @@
 package core_test
 
 import (
-	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -293,8 +292,7 @@ func TestRefusedRequestsCostOnlyThePerson(t *testing.T) {
 	c := caller(acc, "per_last")
 	h.fake.Fail("auth.sendCode", tgerr.New(400, "PHONE_NUMBER_UNOCCUPIED"))
 	require.Equal(t, core.ErrNoAccount, h.askCode(c, phone).Error)
-	h.dial.FailDial(errors.New("no route to Telegram"))
-	require.Equal(t, core.ErrUnavailable, h.askCode(c, phone).Error)
+	h.unreachable(func() { require.Equal(t, core.ErrUnavailable, h.askCode(c, phone).Error) })
 	// The person's count holds the refusal, not the failed dial; the shared guards are whole.
 	for i := range core.DefaultCodesPerHour - 1 {
 		require.Equal(t, core.StepCode, h.askCode(c, testNumber(i)).Step)
@@ -428,7 +426,7 @@ func TestNoTelegramApp(t *testing.T) {
 func TestTelegramUnreachableAtLogin(t *testing.T) {
 	h := newHarness(t)
 	h.fake.AddAccount(phone, "Anna", "Test", "")
-	h.dial.FailDial(errors.New("no route"))
+	h.fake.SetUnreachable(true)
 	st := h.put(map[string]string{core.FieldPhone: phone})
 	require.Equal(t, core.ErrUnavailable, st.Error)
 	require.Zero(t, h.fake.Called("auth.sendCode"))

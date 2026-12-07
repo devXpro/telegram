@@ -10,14 +10,13 @@ import (
 
 	"github.com/devXpro/family-hub/pkg/contract"
 	"github.com/devXpro/family-hub/pkg/contract/sealed"
-	"github.com/gotd/td/telegram/auth"
-	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
 	"go.uber.org/zap"
 
 	"github.com/devXpro/telegram/internal/store"
 	"github.com/devXpro/telegram/internal/tgclient"
 	"github.com/devXpro/telegram/internal/vault"
+	"github.com/devXpro/telegram/pkg/tglite"
 )
 
 // The setup form (hub-module.yaml): two steps, three fields.
@@ -55,13 +54,13 @@ const (
 var setupFields = []string{FieldPhone, FieldCode, FieldPassword}
 
 // pending is a login waiting for its code: the client that asked for the code (Telegram binds the login to its auth
-// key), the phone number and the code hash. In memory only; it ends after LoginTTL.
+// key), the phone number and what Telegram said of the code (its hash and how it went out). In memory only; it ends
+// after LoginTTL.
 type pending struct {
 	conn    tgclient.Conn
 	sess    *sessionStore
 	phone   string
-	hash    string
-	email   bool // the code went to the person's login e-mail
+	sent    tglite.SentCode
 	needPwd bool // the code was right: the account wants its cloud password
 	wrong   int  // wrong codes so far
 	expires time.Time
@@ -253,14 +252,19 @@ func (s *Service) admitPassword(p *person) bool {
 	return true
 }
 
-// codeDigits drops the spaces and dashes people type in a login code.
-func codeDigits(raw string) string {
+// codeOf is the login code as Telegram takes it: a code that is a word or a phrase (sent by SMS as such) as typed,
+// trimmed; any other with the spaces and dashes people type dropped.
+func codeOf(raw string, typ tglite.CodeType) string {
+	raw = strings.TrimSpace(raw)
+	if typ == tglite.CodeSMSWord || typ == tglite.CodeSMSPhrase {
+		return raw
+	}
 	return strings.Map(func(r rune) rune {
 		if r == ' ' || r == '-' {
 			return -1
 		}
 		return r
-	}, strings.TrimSpace(raw))
+	}, raw)
 }
 
 // startLogin asks Telegram for a login code, once, on a new client that then waits for the code.
@@ -290,17 +294,23 @@ func (s *Service) startLogin(ctx context.Context, c Caller, p *person, raw strin
 	sctx, cancel := context.WithTimeout(ctx, startTimeout)
 	defer cancel()
 	sess := &sessionStore{} // memory only until the login completes
-	conn, err := s.cfg.Dialer.Dial(sctx, sess)
+	p.start.Lock()
+	conn, err := s.startClient(sctx, p, sess)
+	p.start.Unlock()
 	if err != nil {
 		release(true) // Telegram was not reached: not the person's doing
 		s.log.Warn("a client for a login did not start", zap.Error(err))
 		return fail(ErrUnavailable)
 	}
-	sent, err := conn.Auth().SendCode(sctx, phone, auth.SendCodeOptions{})
+	sent, err := conn.SendCode(sctx, phone)
 	if err != nil {
 		conn.Close()
 		errCode := s.sendCodeErr(err)
-		if _, refused := tgerr.As(err); refused && errCode != ErrFloodWait {
+		_, refused := tgerr.As(err)
+		switch {
+		case errors.Is(err, tgclient.ErrNotReached):
+			release(true) // no connection came up: nothing went out
+		case refused && errCode != ErrFloodWait:
 			// Telegram refused the request, so no code went out: the shared counts go back. The person's own stays,
 			// so one person's made-up numbers reach Telegram at most CodesPerHour times an hour. A flood wait keeps
 			// every count.
@@ -308,31 +318,14 @@ func (s *Service) startLogin(ctx context.Context, c Caller, p *person, raw strin
 		}
 		return fail(errCode)
 	}
-	lg := &pending{conn: conn, sess: sess, phone: phone, expires: now.Add(s.cfg.LoginTTL)}
-	switch sc := sent.(type) {
-	case *tg.AuthSentCode:
-		lg.hash = sc.PhoneCodeHash
-		switch sc.Type.(type) {
-		case *tg.AuthSentCodeTypeSetUpEmailRequired, *tg.AuthSentCodeTypeFirebaseSMS:
-			conn.Close()
-			return fail(ErrUnsupported)
-		case *tg.AuthSentCodeTypeEmailCode:
-			lg.email = true
-		}
-	case *tg.AuthSentCodeSuccess:
-		if authz, ok := sc.Authorization.(*tg.AuthAuthorization); ok {
-			return s.complete(ctx, c, p, lg, authz)
-		}
-		conn.Close()
-		return fail(ErrUnsupported)
-	default:
-		conn.Close()
-		return fail(ErrUnsupported)
+	lg := &pending{conn: conn, sess: sess, phone: phone, sent: sent, expires: now.Add(s.cfg.LoginTTL)}
+	if sent.Self != nil { // logged in without a code
+		return s.complete(ctx, c, p, lg, *sent.Self)
 	}
 	p.mu.Lock()
 	p.login = lg
 	p.mu.Unlock()
-	s.log.Info("a login code was asked for")
+	s.log.Info("a login code was asked for", zap.String("code_type", sent.Type.String()))
 	return s.state(ctx, c, p, "")
 }
 
@@ -359,15 +352,15 @@ func (s *Service) enterCode(ctx context.Context, c Caller, p *person, code, seal
 	defer cancel()
 
 	if !lg.needPwd {
-		code = codeDigits(code)
+		code = codeOf(code, lg.sent.Type)
 		if code == "" {
 			return stay(ErrInvalidCode)
 		}
-		authz, err := s.signIn(cctx, lg, code)
+		me, err := lg.conn.SignIn(cctx, lg.phone, lg.sent, code)
 		switch {
 		case err == nil:
-			return s.complete(ctx, c, p, lg, authz)
-		case errors.Is(err, auth.ErrPasswordAuthNeeded):
+			return s.complete(ctx, c, p, lg, me)
+		case errors.Is(err, tglite.ErrPasswordNeeded):
 			lg.needPwd = true
 		default:
 			errCode, toPhone := s.signInErr(lg, err)
@@ -402,14 +395,14 @@ func (s *Service) enterCode(ctx context.Context, c Caller, p *person, code, seal
 	if err != nil {
 		return stay(ErrKeyExpired) // sealed for another person, field or key: the browser seals again
 	}
-	// The password exists in clear only here, for this one request: gotd turns it into the SRP proof, then it is
-	// overwritten. It is never stored, logged or put into an error.
-	authz, err := lg.conn.Auth().PasswordWith(cctx, auth.PasswordHashFor(pw))
+	// The password exists in clear only here, for this one request: the client turns it into the SRP proof and
+	// wipes it (and so does this function). It is never stored, logged or put into an error.
+	me, err := lg.conn.CheckPassword(cctx, pw)
 	clear(pw)
 	switch {
 	case err == nil:
-		return s.complete(ctx, c, p, lg, authz)
-	case errors.Is(err, auth.ErrPasswordInvalid):
+		return s.complete(ctx, c, p, lg, me)
+	case errors.Is(err, tglite.ErrPasswordInvalid):
 		return stay(ErrInvalidPassword)
 	}
 	errCode, toPhone := s.signInErr(lg, err)
@@ -419,39 +412,19 @@ func (s *Service) enterCode(ctx context.Context, c Caller, p *person, code, seal
 	return stay(errCode)
 }
 
-// signIn sends the login code: as a phone code, or as an e-mail verification when Telegram sent it by e-mail.
-func (s *Service) signIn(ctx context.Context, lg *pending, code string) (*tg.AuthAuthorization, error) {
-	if !lg.email {
-		return lg.conn.Auth().SignIn(ctx, lg.phone, code, lg.hash)
-	}
-	req := &tg.AuthSignInRequest{PhoneNumber: lg.phone, PhoneCodeHash: lg.hash}
-	req.SetEmailVerification(&tg.EmailVerificationCode{Code: code})
-	res, err := lg.conn.API().AuthSignIn(ctx, req)
-	switch {
-	case tgerr.Is(err, "SESSION_PASSWORD_NEEDED"):
-		return nil, auth.ErrPasswordAuthNeeded
-	case err != nil:
-		return nil, err
-	}
-	switch a := res.(type) {
-	case *tg.AuthAuthorization:
-		return a, nil
-	case *tg.AuthAuthorizationSignUpRequired:
-		return nil, &auth.SignUpRequired{}
-	}
-	return nil, errors.New("core: an unexpected authorization")
-}
-
 // sendCodeErr is the setup error of a failed auth.sendCode.
 func (s *Service) sendCodeErr(err error) string {
-	if _, ok := tgerr.AsFloodWait(err); ok {
-		return ErrFloodWait
-	}
+	var flood *tglite.FloodWaitError
 	switch {
-	case tgerr.Is(err, "PHONE_NUMBER_INVALID", "PHONE_NUMBER_BANNED"):
+	case errors.As(err, &flood):
+		return ErrFloodWait
+	case errors.Is(err, tglite.ErrPhoneInvalid), errors.Is(err, tglite.ErrPhoneBanned):
 		return ErrInvalidPhone
-	case tgerr.Is(err, "PHONE_NUMBER_UNOCCUPIED"):
+	case errors.Is(err, tglite.ErrSignUpRequired):
 		return ErrNoAccount
+	case errors.Is(err, tglite.ErrLoginUnsupported):
+		// A login e-mail to set up first, a payment for the SMS, a flash call or an app check.
+		return ErrUnsupported
 	case tgerr.Is(err, "PHONE_NUMBER_FLOOD", "PHONE_PASSWORD_FLOOD"):
 		return ErrFloodWait
 	case tgerr.Is(err, "API_ID_INVALID", "API_ID_PUBLISHED_FLOOD"):
@@ -464,23 +437,24 @@ func (s *Service) sendCodeErr(err error) string {
 
 // signInErr is the setup error of a failed sign-in step, and whether the login must start again from the phone.
 func (s *Service) signInErr(lg *pending, err error) (code string, toPhone bool) {
-	var signUp *auth.SignUpRequired
-	if _, ok := tgerr.AsFloodWait(err); ok {
-		return ErrFloodWait, false
-	}
+	var flood *tglite.FloodWaitError
 	switch {
-	case errors.As(err, &signUp), tgerr.Is(err, "PHONE_NUMBER_UNOCCUPIED"):
+	case errors.As(err, &flood):
+		return ErrFloodWait, false
+	case errors.Is(err, tglite.ErrSignUpRequired):
 		return ErrNoAccount, true
-	case tgerr.Is(err, "PHONE_CODE_INVALID", "PHONE_CODE_EMPTY", "EMAIL_CODE_INVALID", "CODE_INVALID"):
+	case errors.Is(err, tglite.ErrCodeInvalid):
 		return ErrInvalidCode, false
-	case tgerr.Is(err, "PHONE_CODE_EXPIRED", "EMAIL_CODE_EXPIRED", "PHONE_CODE_HASH_EMPTY"):
+	case errors.Is(err, tglite.ErrCodeExpired):
 		return ErrCodeExpired, true
-	case tgerr.Is(err, "PHONE_NUMBER_INVALID", "PHONE_NUMBER_BANNED"):
+	case errors.Is(err, tglite.ErrPhoneInvalid), errors.Is(err, tglite.ErrPhoneBanned):
 		return ErrInvalidPhone, true
 	case tgerr.Is(err, "PHONE_PASSWORD_FLOOD"):
 		return ErrFloodWait, false
-	case tgerr.Is(err, "PASSWORD_HASH_INVALID"):
+	case errors.Is(err, tglite.ErrPasswordInvalid):
 		return ErrInvalidPassword, false
+	case errors.Is(err, tglite.ErrLoginUnsupported):
+		return ErrUnsupported, true
 	case tgerr.Is(err, "AUTH_RESTART"), lg.dead():
 		return ErrLoginExpired, true
 	}
@@ -488,13 +462,16 @@ func (s *Service) signInErr(lg *pending, err error) (code string, toPhone bool) 
 	return ErrUnavailable, false
 }
 
+// selfOf is the account a login connected: its id and display name.
+func selfOf(me tglite.Self) self {
+	return self{ID: me.ID, Name: userName(&tglite.User{ID: me.ID, FirstName: me.FirstName, LastName: me.LastName,
+		Username: me.Username})}
+}
+
 // complete keeps a finished login: a new data key for the person, their session and account sealed with it, and
 // the login's client becomes the person's live client, its session written through from now on.
-func (s *Service) complete(ctx context.Context, c Caller, p *person, lg *pending, authz *tg.AuthAuthorization) (contract.SetupState, error) {
-	me := self{}
-	if u, ok := authz.User.(*tg.User); ok {
-		me = self{ID: u.ID, Name: userName(u)}
-	}
+func (s *Service) complete(ctx context.Context, c Caller, p *person, lg *pending, authorized tglite.Self) (contract.SetupState, error) {
+	me := selfOf(authorized)
 	selfJSON, err := json.Marshal(me)
 	if err != nil {
 		return contract.SetupState{}, err
@@ -520,12 +497,14 @@ func (s *Service) complete(ctx context.Context, c Caller, p *person, lg *pending
 		defer cancel()
 		_ = lg.conn.LogOut(lctx)
 		s.dropLogin(p)
+		lg.conn.Close()
 		return s.state(ctx, c, p, ErrUnavailable)
 	}
+	l := s.newLive(c, p, lg.conn, box, me)
 	p.mu.Lock()
 	p.login = nil
 	old := p.live
-	p.live = &live{conn: lg.conn, self: me, last: s.now()}
+	p.live = l
 	p.drafts = map[string]*draft{}
 	p.fail = ""
 	p.mu.Unlock()

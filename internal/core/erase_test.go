@@ -1,7 +1,6 @@
 package core_test
 
 import (
-	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -59,7 +58,7 @@ func TestDisconnectWhenTelegramDoesNotAnswer(t *testing.T) {
 	a := h.fake.AddAccount(phone, "Anna", "Test", "")
 	h.connect(a, "")
 	h.restart()
-	h.dial.FailDial(errors.New("no route"))
+	h.fake.SetUnreachable(true)
 	h.put(allEmpty())
 	_, err := h.st.Get(h.ctx(), acc, sub)
 	require.ErrorIs(t, err, store.ErrNotFound, "the person is forgotten even when the log out cannot happen")
@@ -144,12 +143,13 @@ func TestStatus(t *testing.T) {
 	require.True(t, st.Healthy)
 
 	h.restart()
-	h.dial.FailDial(errors.New("no route"))
+	h.fake.SetUnreachable(true)
 	_, err := h.svc.Chats(h.ctx(), h.c, core.ChatsQuery{})
 	require.Equal(t, "unavailable", refusal(t, err))
 	st = h.svc.Status(h.ctx(), h.c)
 	require.True(t, st.Configured)
 	require.False(t, st.Healthy)
+	h.fake.SetUnreachable(false)
 	_, err = h.svc.Chats(h.ctx(), h.c, core.ChatsQuery{})
 	require.NoError(t, err)
 	require.True(t, h.svc.Status(h.ctx(), h.c).Healthy)

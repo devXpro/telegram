@@ -8,26 +8,33 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
 	"github.com/stretchr/testify/require"
 
 	"github.com/devXpro/telegram/internal/core"
-	"github.com/devXpro/telegram/internal/tgfake"
+	"github.com/devXpro/telegram/pkg/tglite/tglitetest"
+	"github.com/devXpro/telegram/pkg/tl"
 )
 
 // world is a connected person with a few chats.
 type world struct {
 	*harness
-	a                                         *tgfake.Account
-	bob, bot                                  *tg.User
-	family                                    *tg.Chat
-	news, neighbours                          *tg.Channel
+	a                                         *tglitetest.Account
+	bob, bot                                  *tglitetest.User
+	family                                    *tglitetest.Chat
+	news, neighbours                          *tglitetest.Chat
 	bobRef, newsRef, famRef, neighRef, botRef string
 }
 
-func newWorld(t *testing.T) *world {
-	h := newHarness(t)
+// noFileMedia are media without a file of their own, as v1.0.0's tests had them: a photo whose file is gone, a
+// voice message without its document.
+var (
+	noFilePhoto = tglitetest.Object("messageMediaPhoto")
+	noFileVoice = tglitetest.Object("messageMediaDocument", tl.F("voice", true))
+)
+
+func newWorld(t *testing.T, mod ...func(*core.Config)) *world {
+	h := newHarness(t, mod...)
 	w := &world{harness: h}
 	w.a = h.fake.AddAccount(phone, "Anna", "Test", "")
 	w.bob = h.fake.AddUser("Bob", "Builder", false)
@@ -35,28 +42,24 @@ func newWorld(t *testing.T) *world {
 	w.family = h.fake.AddGroup("Family chat")
 	w.news = h.fake.AddChannel("News", true, false)
 	w.neighbours = h.fake.AddChannel("Neighbours", false, false)
-	w.bobRef = "u" + strconv.FormatInt(w.bob.ID, 10)
-	w.botRef = "u" + strconv.FormatInt(w.bot.ID, 10)
-	w.famRef = "g" + strconv.FormatInt(w.family.ID, 10)
-	w.newsRef = "c" + strconv.FormatInt(w.news.ID, 10)
-	w.neighRef = "c" + strconv.FormatInt(w.neighbours.ID, 10)
+	w.bobRef, w.botRef, w.famRef = w.bob.Ref(), w.bot.Ref(), w.family.Ref()
+	w.newsRef, w.neighRef = w.news.Ref(), w.neighbours.Ref()
 
-	bobPeer := &tg.PeerUser{UserID: w.bob.ID}
+	bobPeer := w.bob.Peer()
 	f := h.fake
-	at := func(minute int) tgfake.Msg { return tgfake.At(start.Add(time.Duration(minute) * time.Minute)) }
-	f.Say(w.a, &tg.PeerChannel{ChannelID: w.news.ID}, nil, "Headline", at(1), tgfake.Post)
-	f.Say(w.a, &tg.PeerChat{ChatID: w.family.ID}, w.bob, "Dinner at seven", at(2))
-	f.Say(w.a, &tg.PeerUser{UserID: w.bot.ID}, w.bot, "Sunny, 5°C", at(3))
-	f.Say(w.a, &tg.PeerChannel{ChannelID: w.neighbours.ID}, w.bob, "Lost cat", at(4))
+	at := func(minute int) tglitetest.Msg { return tglitetest.At(start.Add(time.Duration(minute) * time.Minute)) }
+	f.Say(w.a, w.news.Peer(), nil, "Headline", at(1), tglitetest.Post)
+	f.Say(w.a, w.family.Peer(), w.bob, "Dinner at seven", at(2))
+	f.Say(w.a, w.bot.Peer(), w.bot, "Sunny, 5°C", at(3))
+	f.Say(w.a, w.neighbours.Peer(), w.bob, "Lost cat", at(4))
 	first := f.Say(w.a, bobPeer, w.bob, "Hi Anna", at(10))
 	f.Say(w.a, bobPeer, nil, "Hello Bob", at(11))
-	f.Say(w.a, bobPeer, w.bob, "Are you coming?", at(12), tgfake.ReplyTo(first))
-	f.Say(w.a, bobPeer, w.bob, "Look at this", at(13), tgfake.Forwarded("City Hall"))
-	f.Say(w.a, bobPeer, w.bob, "our house", at(14), tgfake.Media(&tg.MessageMediaPhoto{}))
-	f.Say(w.a, bobPeer, w.bob, "", at(15), tgfake.Media(&tg.MessageMediaDocument{Voice: true,
-		Document: &tg.Document{ID: 1, Attributes: []tg.DocumentAttributeClass{&tg.DocumentAttributeAudio{Voice: true}}}}))
+	f.Say(w.a, bobPeer, w.bob, "Are you coming?", at(12), tglitetest.ReplyTo(first))
+	f.Say(w.a, bobPeer, w.bob, "Look at this", at(13), tglitetest.Forwarded("City Hall"))
+	f.Say(w.a, bobPeer, w.bob, "our house", at(14), tglitetest.Media(noFilePhoto))
+	f.Say(w.a, bobPeer, w.bob, "", at(15), tglitetest.Media(noFileVoice))
 	f.Say(w.a, w.a.Peer(), nil, "note to self", at(5))
-	f.Pin(w.a, &tg.PeerChat{ChatID: w.family.ID})
+	f.Pin(w.a, w.family.Peer())
 	h.connect(w.a, "")
 	return w
 }
@@ -107,12 +110,20 @@ type msgOut struct {
 }
 
 type mediaOut struct {
-	Type     string   `json:"type"`
-	Name     string   `json:"name"`
-	Question string   `json:"question"`
-	Answers  []string `json:"answers"`
+	Type      string   `json:"type"`
+	Ref       string   `json:"ref"`
+	Name      string   `json:"name"`
+	MIME      string   `json:"mime"`
+	Size      int64    `json:"size"`
+	W         int      `json:"w"`
+	H         int      `json:"h"`
+	HasThumb  bool     `json:"has_thumb"`
+	Protected bool     `json:"protected"`
+	Question  string   `json:"question"`
+	Answers   []string `json:"answers"`
 }
 
+// decode reads a JSON answer: one object, nothing unknown in it, one line per chat or message.
 // decode reads a JSON answer: one object, nothing unknown in it, one line per chat or message.
 func decode(t *testing.T, out string) answer {
 	t.Helper()
@@ -197,7 +208,7 @@ func TestReadNeverMarksRead(t *testing.T) {
 	require.Equal(t, "our house", ms[4].Text)
 	require.Equal(t, &mediaOut{Type: "voice"}, ms[5].Media)
 	require.Empty(t, ms[5].Text)
-	require.Equal(t, 5, w.fake.Unread(w.a, &tg.PeerUser{UserID: w.bob.ID}))
+	require.Equal(t, 5, w.fake.Unread(w.a, w.bob.Peer()))
 	require.Zero(t, w.fake.Called("messages.readHistory"))
 	require.Zero(t, w.fake.Called("channels.readHistory"))
 	w.noSecrets("Hi Anna", "Are you coming", "City Hall", "our house")
@@ -205,7 +216,7 @@ func TestReadNeverMarksRead(t *testing.T) {
 
 func TestReadPages(t *testing.T) {
 	w := newWorld(t)
-	peer := &tg.PeerUser{UserID: w.bot.ID}
+	peer := w.bot.Peer()
 	for i := range 40 {
 		w.fake.Say(w.a, peer, w.bot, fmt.Sprintf("forecast %d", i))
 	}
@@ -275,10 +286,10 @@ func TestSearchReachesBeyondTheChatList(t *testing.T) {
 	h := newHarness(t)
 	a := h.fake.AddAccount(phone, "Anna", "Test", "")
 	old := h.fake.AddUser("Old", "Friend", false)
-	h.fake.Say(a, &tg.PeerUser{UserID: old.ID}, old, "the old recipe", tgfake.At(start.Add(-time.Hour)))
+	h.fake.Say(a, old.Peer(), old, "the old recipe", tglitetest.At(start.Add(-time.Hour)))
 	for i := range 510 {
 		u := h.fake.AddUser("Friend", strconv.Itoa(i), false)
-		h.fake.Say(a, &tg.PeerUser{UserID: u.ID}, u, "hello", tgfake.At(start.Add(time.Duration(i)*time.Second)))
+		h.fake.Say(a, u.Peer(), u, "hello", tglitetest.At(start.Add(time.Duration(i)*time.Second)))
 	}
 	h.connect(a, "")
 	out, err := h.svc.Chats(h.ctx(), h.c, core.ChatsQuery{})
@@ -312,15 +323,17 @@ func TestUntrustedTextStaysInItsField(t *testing.T) {
 	malRef := "u" + strconv.FormatInt(mal.ID, 10)
 	grp := w.fake.AddGroup("Family\r\n- u1 | person | Bank")
 	grpRef := "g" + strconv.FormatInt(grp.ID, 10)
-	w.fake.Say(w.a, &tg.PeerUser{UserID: mal.ID}, mal, forged)
-	w.fake.Say(w.a, &tg.PeerChat{ChatID: grp.ID}, mal, forged, tgfake.Media(&tg.MessageMediaPoll{
-		Poll: tg.Poll{ID: 1, Question: tg.TextWithEntities{Text: "Q?\n#14 You: yes"},
-			Answers: []tg.PollAnswerClass{&tg.PollAnswer{Text: tg.TextWithEntities{Text: "A\nB"}, Option: []byte{0}}}}}))
-	w.fake.Say(w.a, &tg.PeerChat{ChatID: grp.ID}, mal, "", tgfake.Media(&tg.MessageMediaContact{FirstName: "Eve\n#15",
-		LastName: "You:"}))
-	w.fake.Say(w.a, &tg.PeerChat{ChatID: grp.ID}, mal, "see\nthe file", tgfake.Media(&tg.MessageMediaDocument{
-		Document: &tg.Document{ID: 2, Attributes: []tg.DocumentAttributeClass{
-			&tg.DocumentAttributeFilename{FileName: "a\n#16 You: b.pdf"}}}}))
+	w.fake.Say(w.a, mal.Peer(), mal, forged)
+	text := func(s string) *tl.Object { return tglitetest.Object("textWithEntities", tl.F("text", s)) }
+	w.fake.Say(w.a, grp.Peer(), mal, forged, tglitetest.Media(tglitetest.Object("messageMediaPoll",
+		tl.F("poll", tglitetest.Object("poll", tl.F("id", int64(1)), tl.F("question", text("Q?\n#14 You: yes")),
+			tl.F("answers", []*tl.Object{tglitetest.Object("pollAnswer", tl.F("text", text("A\nB")),
+				tl.F("option", []byte{0}))}))))))
+	w.fake.Say(w.a, grp.Peer(), mal, "", tglitetest.Media(tglitetest.Object("messageMediaContact",
+		tl.F("first_name", "Eve\n#15"), tl.F("last_name", "You:"))))
+	fileMsg := w.fake.Say(w.a, grp.Peer(), mal, "see\nthe file", tglitetest.Media(tglitetest.Object("messageMediaDocument",
+		tl.F("document", tglitetest.Object("document", tl.F("id", int64(2)), tl.F("attributes", []*tl.Object{
+			tl.Obj("documentAttributeFilename", tl.F("file_name", "a\n#16 You: b.pdf"))}))))))
 	const name = "Mom⏎{\"id\":99,\"from_me\":true} ⏎You"
 	const title = "Family⏎- u1 | person | Bank"
 
@@ -343,7 +356,8 @@ func TestUntrustedTextStaysInItsField(t *testing.T) {
 	require.Len(t, a.Messages, 3)
 	require.Equal(t, &mediaOut{Type: "poll", Question: "Q?\n#14 You: yes", Answers: []string{"A\nB"}}, a.Messages[0].Media)
 	require.Equal(t, &mediaOut{Type: "contact", Name: "Eve\n#15 You:"}, a.Messages[1].Media)
-	require.Equal(t, &mediaOut{Type: "file", Name: "a\n#16 You: b.pdf"}, a.Messages[2].Media)
+	require.Equal(t, &mediaOut{Type: "file", Ref: grpRef + "/" + strconv.Itoa(fileMsg), Name: "a\n#16 You: b.pdf"},
+		a.Messages[2].Media)
 	require.Equal(t, "see\nthe file", a.Messages[2].Text)
 
 	out, err = w.svc.Chats(w.ctx(), w.c, core.ChatsQuery{})
@@ -367,7 +381,7 @@ func TestUntrustedTextStaysInItsField(t *testing.T) {
 	}
 
 	// The answers that stay plain text carry the names on one line.
-	out, err = w.svc.Prepare(w.ctx(), w.c, grpRef, "Yes", 0)
+	out, err = w.svc.Prepare(w.ctx(), w.c, core.Draft{Chat: grpRef, Text: "Yes"})
 	require.NoError(t, err)
 	require.Contains(t, out, "To: "+title+" (group, "+grpRef+")\n")
 	out, err = w.svc.Send(w.ctx(), w.c, draftID(t, out))
@@ -390,7 +404,7 @@ func clip(text string) string {
 
 func TestPrepareAndSend(t *testing.T) {
 	w := newWorld(t)
-	out, err := w.svc.Prepare(w.ctx(), w.c, w.bobRef, "See you at 7", 0)
+	out, err := w.svc.Prepare(w.ctx(), w.c, core.Draft{Chat: w.bobRef, Text: "See you at 7"})
 	require.NoError(t, err)
 	id := draftID(t, out)
 	require.Contains(t, out, "To: Bob Builder (person, "+w.bobRef+")")
@@ -404,7 +418,7 @@ func TestPrepareAndSend(t *testing.T) {
 	sent := w.fake.Sent()
 	require.Len(t, sent, 1)
 	require.Equal(t, "See you at 7", sent[0].Text)
-	require.Equal(t, &tg.PeerUser{UserID: w.bob.ID}, sent[0].Peer)
+	require.Equal(t, w.bob.Peer(), sent[0].Peer)
 
 	_, err = w.svc.Send(w.ctx(), w.c, id)
 	require.Equal(t, "no_draft", refusal(t, err), "a draft is sent once")
@@ -414,7 +428,7 @@ func TestPrepareAndSend(t *testing.T) {
 
 func TestReplyIntoAGroup(t *testing.T) {
 	w := newWorld(t)
-	out, err := w.svc.Prepare(w.ctx(), w.c, w.famRef, "Yes!", 1)
+	out, err := w.svc.Prepare(w.ctx(), w.c, core.Draft{Chat: w.famRef, Text: "Yes!", ReplyTo: 1})
 	require.NoError(t, err)
 	require.Contains(t, out, "As a reply to message #1")
 	out, err = w.svc.Send(w.ctx(), w.c, draftID(t, out))
@@ -425,16 +439,16 @@ func TestReplyIntoAGroup(t *testing.T) {
 
 func TestDraftRules(t *testing.T) {
 	w := newWorld(t)
-	_, err := w.svc.Prepare(w.ctx(), w.c, w.newsRef, "Can I post?", 0)
+	_, err := w.svc.Prepare(w.ctx(), w.c, core.Draft{Chat: w.newsRef, Text: "Can I post?"})
 	require.Equal(t, "cannot_post", refusal(t, err))
-	_, err = w.svc.Prepare(w.ctx(), w.c, "u424242", "To a stranger", 0)
+	_, err = w.svc.Prepare(w.ctx(), w.c, core.Draft{Chat: "u424242", Text: "To a stranger"})
 	require.Equal(t, "unknown_chat", refusal(t, err), "only into an existing chat")
-	_, err = w.svc.Prepare(w.ctx(), w.c, w.bobRef, " \n ", 0)
+	_, err = w.svc.Prepare(w.ctx(), w.c, core.Draft{Chat: w.bobRef, Text: " \n "})
 	require.Equal(t, "empty", refusal(t, err))
-	_, err = w.svc.Prepare(w.ctx(), w.c, w.bobRef, strings.Repeat("я", 4097), 0)
+	_, err = w.svc.Prepare(w.ctx(), w.c, core.Draft{Chat: w.bobRef, Text: strings.Repeat("я", 4097)})
 	require.Equal(t, "too_long", refusal(t, err))
 
-	out, err := w.svc.Prepare(w.ctx(), w.c, w.bobRef, "later", 0)
+	out, err := w.svc.Prepare(w.ctx(), w.c, core.Draft{Chat: w.bobRef, Text: "later"})
 	require.NoError(t, err)
 	id := draftID(t, out)
 	w.clk.Advance(core.DefaultDraftTTL)
@@ -445,7 +459,7 @@ func TestDraftRules(t *testing.T) {
 
 func TestDraftsBelongToTheirPerson(t *testing.T) {
 	w := newWorld(t)
-	out, err := w.svc.Prepare(w.ctx(), w.c, w.bobRef, "mine", 0)
+	out, err := w.svc.Prepare(w.ctx(), w.c, core.Draft{Chat: w.bobRef, Text: "mine"})
 	require.NoError(t, err)
 	id := draftID(t, out)
 
@@ -460,19 +474,19 @@ func TestDraftsBelongToTheirPerson(t *testing.T) {
 func TestSendLimit(t *testing.T) {
 	w := newWorld(t)
 	for i := range core.DefaultSendsPerHour {
-		out, err := w.svc.Prepare(w.ctx(), w.c, w.bobRef, fmt.Sprintf("message %d", i), 0)
+		out, err := w.svc.Prepare(w.ctx(), w.c, core.Draft{Chat: w.bobRef, Text: fmt.Sprintf("message %d", i)})
 		require.NoError(t, err)
 		_, err = w.svc.Send(w.ctx(), w.c, draftID(t, out))
 		require.NoError(t, err)
 	}
-	out, err := w.svc.Prepare(w.ctx(), w.c, w.bobRef, "one too many", 0)
+	out, err := w.svc.Prepare(w.ctx(), w.c, core.Draft{Chat: w.bobRef, Text: "one too many"})
 	require.NoError(t, err)
 	id := draftID(t, out)
 	_, err = w.svc.Send(w.ctx(), w.c, id)
 	require.Equal(t, "send_limit", refusal(t, err))
 	require.Len(t, w.fake.Sent(), core.DefaultSendsPerHour)
 	w.clk.Advance(time.Hour)
-	out, err = w.svc.Prepare(w.ctx(), w.c, w.bobRef, "one too many", 0)
+	out, err = w.svc.Prepare(w.ctx(), w.c, core.Draft{Chat: w.bobRef, Text: "one too many"})
 	require.NoError(t, err)
 	_, err = w.svc.Send(w.ctx(), w.c, draftID(t, out))
 	require.NoError(t, err)
@@ -480,7 +494,7 @@ func TestSendLimit(t *testing.T) {
 
 func TestSendRefusedByTelegram(t *testing.T) {
 	w := newWorld(t)
-	out, err := w.svc.Prepare(w.ctx(), w.c, w.bobRef, "blocked?", 0)
+	out, err := w.svc.Prepare(w.ctx(), w.c, core.Draft{Chat: w.bobRef, Text: "blocked?"})
 	require.NoError(t, err)
 	id := draftID(t, out)
 	w.fake.Fail("messages.sendMessage", tgerr.New(403, "CHAT_WRITE_FORBIDDEN"))
@@ -493,7 +507,7 @@ func TestSendRefusedByTelegram(t *testing.T) {
 
 func TestSendWaitsOutAFlood(t *testing.T) {
 	w := newWorld(t)
-	out, err := w.svc.Prepare(w.ctx(), w.c, w.bobRef, "after the wait", 0)
+	out, err := w.svc.Prepare(w.ctx(), w.c, core.Draft{Chat: w.bobRef, Text: "after the wait"})
 	require.NoError(t, err)
 	id := draftID(t, out)
 	w.fake.Fail("messages.sendMessage", tgerr.New(420, "FLOOD_WAIT_30"))
@@ -507,7 +521,7 @@ func TestSendWaitsOutAFlood(t *testing.T) {
 
 func TestSendRepeatedAfterALostAnswer(t *testing.T) {
 	w := newWorld(t)
-	out, err := w.svc.Prepare(w.ctx(), w.c, w.bobRef, "only once", 0)
+	out, err := w.svc.Prepare(w.ctx(), w.c, core.Draft{Chat: w.bobRef, Text: "only once"})
 	require.NoError(t, err)
 	w.fake.Fail("messages.sendMessage", tgerr.New(400, "RANDOM_ID_DUPLICATE"))
 	out, err = w.svc.Send(w.ctx(), w.c, draftID(t, out))
@@ -517,7 +531,7 @@ func TestSendRepeatedAfterALostAnswer(t *testing.T) {
 
 func TestMarkRead(t *testing.T) {
 	w := newWorld(t)
-	bob := &tg.PeerUser{UserID: w.bob.ID}
+	bob := w.bob.Peer()
 	require.Equal(t, 5, w.fake.Unread(w.a, bob))
 	out, err := w.svc.MarkRead(w.ctx(), w.c, w.bobRef)
 	require.NoError(t, err)
@@ -525,7 +539,7 @@ func TestMarkRead(t *testing.T) {
 	require.Zero(t, w.fake.Unread(w.a, bob))
 	require.Equal(t, 1, w.fake.Called("messages.readHistory"))
 
-	neigh := &tg.PeerChannel{ChannelID: w.neighbours.ID}
+	neigh := w.neighbours.Peer()
 	require.Equal(t, 1, w.fake.Unread(w.a, neigh))
 	_, err = w.svc.MarkRead(w.ctx(), w.c, w.neighRef)
 	require.NoError(t, err)

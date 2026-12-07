@@ -17,7 +17,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gotd/td/tg"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -32,7 +31,8 @@ import (
 	"github.com/devXpro/telegram/internal/store"
 	"github.com/devXpro/telegram/internal/testlog"
 	"github.com/devXpro/telegram/internal/tgclient"
-	"github.com/devXpro/telegram/internal/tgfake"
+	"github.com/devXpro/telegram/pkg/tglite"
+	"github.com/devXpro/telegram/pkg/tglite/tglitetest"
 )
 
 const (
@@ -46,7 +46,7 @@ type rig struct {
 	t       *testing.T
 	ts      *httptest.Server
 	signer  *contract.Signer
-	fake    *tgfake.Telegram
+	fake    *tglitetest.Telegram
 	svc     *core.Service
 	logs    *testlog.Buffer
 	answers *testlog.Buffer // every HTTP answer the module gave, MCP ones included
@@ -54,9 +54,8 @@ type rig struct {
 }
 
 type rigOptions struct {
-	// mtproto runs the real gotd client against the fake behind gotd's MTProto cluster on loopback; otherwise the
-	// fake answers the client's calls directly.
-	mtproto bool
+	// exchange makes the clients run a real key exchange with the fake rather than take pre-shared keys.
+	exchange bool
 	// store and dump replace the memory store.
 	store store.Store
 	dump  func() [][]byte
@@ -74,7 +73,7 @@ func newRig(t *testing.T, o rigOptions) *rig {
 	v, err := contract.NewVerifier(contract.VerifierConfig{JWKSFile: jwks, Issuer: issuer, ModuleID: module})
 	require.NoError(t, err)
 
-	r := &rig{t: t, signer: signer, fake: tgfake.New(), answers: &testlog.Buffer{}}
+	r := &rig{t: t, signer: signer, fake: tglitetest.New(), answers: &testlog.Buffer{}}
 	log, logs := testlog.New()
 	r.logs = logs
 	if o.store == nil {
@@ -82,25 +81,25 @@ func newRig(t *testing.T, o rigOptions) *rig {
 		o.store, o.dump = mem, mem.Dump
 	}
 	r.dump = o.dump
+	t.Cleanup(func() {
+		require.NoError(t, r.fake.Err(), "the fake's own faults")
+		require.Zero(t, r.fake.Refused(), "a client dialed off the fake's DCs")
+	})
 
 	var dialer tgclient.Dialer
-	switch {
-	case o.noApp:
-	case o.mtproto:
-		ctx, cancel := context.WithCancel(context.Background())
-		t.Cleanup(cancel)
-		served, opts, err := r.fake.Serve(ctx)
-		require.NoError(t, err)
-		t.Cleanup(func() { require.Zero(t, served.Refused(), "a client dialed off the loopback interface") })
+	if !o.noApp {
+		var opts []tglitetest.Option
+		if o.exchange {
+			opts = append(opts, tglitetest.Exchange())
+		}
 		d, err := tgclient.New(tgclient.Config{AppID: 4242, AppHash: "test-app-hash-not-real", Version: "test",
-			Log: log, ReadyTimeout: 20 * time.Second, Options: opts})
+			Log: log, Options: func(cfg *tglite.Config) { r.fake.Configure(cfg, opts...) }})
 		require.NoError(t, err)
 		dialer = d
-	default:
-		dialer = tgfake.NewDialer(r.fake)
 	}
 	svc, err := core.New(core.Config{Store: o.store, KEK: coretest.KEK(), Dialer: dialer, Log: log, Module: module,
-		Issuer: issuer, NewSealKey: coretest.SealKeys()})
+		Issuer: issuer, NewSealKey: coretest.SealKeys(), ReadEvery: time.Microsecond, ReadBurst: 1000,
+		SendGap: time.Microsecond})
 	require.NoError(t, err)
 	t.Cleanup(svc.Close)
 	r.svc = svc
@@ -207,7 +206,7 @@ func seal(t *testing.T, st contract.SetupState, sub, field, value string) string
 }
 
 // connect logs person sub in to account a (no cloud password) through the hub's setup calls.
-func (r *rig) connect(sub string, a *tgfake.Account) {
+func (r *rig) connect(sub string, a *tglitetest.Account) {
 	r.t.Helper()
 	st := r.setup(sub, map[string]string{core.FieldPhone: "+" + a.Phone})
 	require.Equal(r.t, core.StepCode, st.Step, "error %q", st.Error)
@@ -358,8 +357,8 @@ func TestManifestMatchesTheModule(t *testing.T) {
 	for _, tool := range m.Tools {
 		names = append(names, tool.Name)
 	}
-	require.Equal(t, []string{"telegram_chats", "telegram_read", "telegram_search", "telegram_prepare_message",
-		"telegram_send_prepared", "telegram_mark_read"}, names)
+	require.Equal(t, []string{"telegram_chats", "telegram_read", "telegram_search", "telegram_media",
+		"telegram_prepare_message", "telegram_send_prepared", "telegram_mark_read"}, names)
 }
 
 func TestInstructions(t *testing.T) {
@@ -395,7 +394,7 @@ func markerLogin(t *testing.T, r *rig) {
 	)
 	a := r.fake.AddAccount("+99966 2 0001", "Marker", "Person", password)
 	bob := r.fake.AddUser("Bob", "Builder", false)
-	r.fake.Say(a, &tg.PeerUser{UserID: bob.ID}, bob, "hello from Bob")
+	r.fake.Say(a, bob.Peer(), bob, "hello from Bob")
 
 	st := r.setup(sub, nil)
 	require.Equal(t, core.StepPhone, st.Step)
@@ -427,19 +426,19 @@ func markerLogin(t *testing.T, r *rig) {
 	require.Contains(t, logs, "a person connected their Telegram")
 }
 
-// TestMarker: the marker test over the fake client.
+// TestMarker: the marker test, the clients on pre-shared keys.
 func TestMarker(t *testing.T) { markerLogin(t, newRig(t, rigOptions{})) }
 
-// TestMarkerOverMTProto: the marker test with the real gotd client, its SRP and its session, over MTProto to the fake
-// on loopback.
-func TestMarkerOverMTProto(t *testing.T) { markerLogin(t, newRig(t, rigOptions{mtproto: true})) }
+// TestMarkerWithKeyExchange: the marker test with a real key exchange: the auth key made over MTProto, then the login,
+// its SRP and the tools.
+func TestMarkerWithKeyExchange(t *testing.T) { markerLogin(t, newRig(t, rigOptions{exchange: true})) }
 
 // TestPeopleSeeOnlyTheirOwn: two people of one family, one connected; the other sees nothing of it.
 func TestPeopleSeeOnlyTheirOwn(t *testing.T) {
 	r := newRig(t, rigOptions{})
 	a := r.fake.AddAccount("+99966 2 0001", "Anna", "Test", "")
 	bob := r.fake.AddUser("Bob", "Builder", false)
-	r.fake.Say(a, &tg.PeerUser{UserID: bob.ID}, bob, "only for Anna")
+	r.fake.Say(a, bob.Peer(), bob, "only for Anna")
 	r.connect("per_anna", a)
 
 	require.False(t, r.setup("per_olga", nil).Configured)
@@ -467,7 +466,7 @@ func TestPrepareAndSendOverMCP(t *testing.T) {
 	r := newRig(t, rigOptions{})
 	a := r.fake.AddAccount("+99966 2 0001", "Anna", "Test", "")
 	bob := r.fake.AddUser("Bob", "Builder", false)
-	r.fake.Say(a, &tg.PeerUser{UserID: bob.ID}, bob, "are you coming?")
+	r.fake.Say(a, bob.Peer(), bob, "are you coming?")
 	r.connect("per_anna", a)
 	cs := r.mcp("per_anna")
 	ref := "u" + strconv.FormatInt(bob.ID, 10)

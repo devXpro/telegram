@@ -1,63 +1,60 @@
-// Package tgclient starts and stops the MTProto clients of the module (gotd/td): one client per person, started on
-// demand with that person's session storage, run until the module stops it.
+// Package tgclient starts and stops the module's Telegram clients (package pkg/tglite): one client per person,
+// started with that person's session store, run until the module stops it.
 //
-// The client shows itself honestly in Telegram's Devices list (DeviceModel "Family Hub", never an imitation of an
-// official app), runs without updates (no update handler, no background polling, never account.updateStatus),
-// honours FLOOD_WAIT (floodwait) and paces its requests (ratelimit). The login requests are exempt from the flood
-// waiter: a login code is requested once and never sent again behind the person's back.
+// The client shows itself honestly in Telegram's Devices list (device model "Family Hub", system "Linux", the
+// module's version, never an imitation of an official app) and asks Telegram for no updates: it reads on demand. A
+// FLOOD_WAIT of up to MaxFloodWait is waited out once; a longer one goes back to the caller. Login steps are never
+// repeated (tglite sends them at most once).
 package tgclient
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"sync"
 	"time"
 
-	"github.com/gotd/contrib/middleware/floodwait"
-	"github.com/gotd/contrib/middleware/ratelimit"
-	"github.com/gotd/td/session"
-	"github.com/gotd/td/telegram"
-	"github.com/gotd/td/telegram/auth"
-	"github.com/gotd/td/tg"
 	"go.uber.org/zap"
-	"golang.org/x/time/rate"
 
-	"github.com/devXpro/telegram/internal/logx"
+	"github.com/devXpro/telegram/pkg/tglite"
+	"github.com/devXpro/telegram/pkg/tl"
 )
 
-// Conn is one running client.
+// MaxFloodWait is the longest FLOOD_WAIT a client waits out by itself.
+const MaxFloodWait = 15 * time.Second
+
+// ErrNotReached is in the chain of a request's error when no connection to Telegram could even be opened: nothing of
+// the request went out (a login code request that never reached Telegram costs no code).
+var ErrNotReached = errors.New("tgclient: Telegram was not reached")
+
+// Conn is one running client. Its methods are safe for concurrent use until Close.
 type Conn interface {
-	// API is the raw API; safe for concurrent calls.
-	API() *tg.Client
-	// Auth is the login API (SendCode, SignIn, PasswordWith).
-	Auth() *auth.Client
-	// LogOut ends the authorization on Telegram's side and wipes the stored session (StoreSession(nil)). A session
-	// Telegram already ended counts as logged out.
+	// Invoker calls any method of Telegram's API; the module's Messenger reads and sends through it.
+	tglite.Invoker
+	// The login steps (tglite.Client's).
+	SendCode(ctx context.Context, phone string) (tglite.SentCode, error)
+	SignIn(ctx context.Context, phone string, sent tglite.SentCode, code string) (tglite.Self, error)
+	CheckPassword(ctx context.Context, password []byte) (tglite.Self, error)
+	// LogOut ends the authorization on Telegram's side; a session Telegram already ended counts as logged out.
 	LogOut(ctx context.Context) error
-	// Close stops the client and waits for it.
+	// Download and Upload move files (tglite.Client's).
+	Download(ctx context.Context, loc tglite.FileLocation, w io.Writer, maxBytes int64,
+		refresh func(ctx context.Context) (tglite.FileLocation, error)) (tglite.FileInfo, error)
+	Upload(ctx context.Context, r io.Reader, size int64, name string) (*tl.Object, tglite.FileInfo, error)
+	// Close stops the client and waits until it stopped: its connections are closed and its session saved.
 	Close()
-	// Done is closed once the client stopped, by Close or by itself (e.g. its authorization was lost).
+	// Done is closed once the client stopped.
 	Done() <-chan struct{}
 }
 
 // Dialer starts clients.
 type Dialer interface {
-	// Dial starts a client with the session in storage and returns once it is connected. ctx bounds only the
-	// start: the client runs until Close.
-	Dial(ctx context.Context, storage session.Storage) (Conn, error)
+	// Dial starts a client with the session in store and returns once it runs. Connections open on its first
+	// request.
+	Dial(ctx context.Context, store tglite.SessionStore) (Conn, error)
 }
-
-// Defaults of a Dialer.
-const (
-	DefaultReadyTimeout = 30 * time.Second
-	floodMaxWait        = 15 * time.Second
-	floodMaxRetries     = 2
-	stopTimeout         = 10 * time.Second
-)
-
-// ErrNotReady is returned when a client does not connect within the ready timeout.
-var ErrNotReady = errors.New("tgclient: Telegram did not answer in time")
 
 // Config is a Dialer's configuration.
 type Config struct {
@@ -66,143 +63,111 @@ type Config struct {
 	// Version is the module's version, shown as the app version in Telegram's Devices list.
 	Version string
 	Log     *zap.Logger
-	// ReadyTimeout bounds a start (DefaultReadyTimeout when 0).
-	ReadyTimeout time.Duration
-	// Options adjusts the client options before the client is made: tests point the client at a local fake
-	// cluster with it. Nil in production.
-	Options func(*telegram.Options)
+	// Options adjusts each client's configuration before the client is made: tests point it at an in-memory
+	// Telegram (tglitetest). Nil in production.
+	Options func(*tglite.Config)
 }
 
 // New returns a Dialer for the app of cfg.
-func New(cfg Config) (*GotdDialer, error) {
+func New(cfg Config) (*TgliteDialer, error) {
 	if cfg.AppID <= 0 || cfg.AppHash == "" {
 		return nil, errors.New("tgclient: the Telegram app id and hash are required")
 	}
 	if cfg.Log == nil {
 		cfg.Log = zap.NewNop()
 	}
-	if cfg.ReadyTimeout <= 0 {
-		cfg.ReadyTimeout = DefaultReadyTimeout
-	}
-	return &GotdDialer{cfg: cfg}, nil
+	return &TgliteDialer{cfg: cfg}, nil
 }
 
-// GotdDialer is the Dialer of real clients.
-type GotdDialer struct{ cfg Config }
+// TgliteDialer is the Dialer of real clients.
+type TgliteDialer struct{ cfg Config }
 
-var _ Dialer = (*GotdDialer)(nil)
+var _ Dialer = (*TgliteDialer)(nil)
 
 // Device is how the module shows itself in Telegram's Devices list.
-func Device(version string) telegram.DeviceConfig {
-	return telegram.DeviceConfig{
-		DeviceModel:    "Family Hub",
-		SystemVersion:  "Linux",
-		AppVersion:     version,
-		SystemLangCode: "en",
-		LangCode:       "en",
-	}
+func Device(version string) tglite.Device {
+	return tglite.Device{Model: "Family Hub", System: "Linux", AppVersion: version, LangCode: "en"}
 }
 
-// loginMethods are never retried by the flood waiter: a FLOOD_WAIT on them goes back to the person as is.
-var loginMethods = []uint32{
-	tg.AuthSendCodeRequestTypeID,
-	tg.AuthResendCodeRequestTypeID,
-	tg.AuthSignInRequestTypeID,
-	tg.AuthCheckPasswordRequestTypeID,
-}
-
-// Options returns the client options of the module for storage, without the middlewares.
-func (d *GotdDialer) options(storage session.Storage) telegram.Options {
-	return telegram.Options{
-		SessionStorage: storage,
-		Logger:         logx.Gotd(d.cfg.Log),
-		Device:         Device(d.cfg.Version),
-		NoUpdates:      true,
-		// A lost authorization (the session was ended from another device) stops the client; the module sees the
-		// error of the request and asks the person to connect again.
-		OnAuthLost: func(_ context.Context, err error) error { return err },
+// config is the client configuration of the module for store.
+func (d *TgliteDialer) config(store tglite.SessionStore) tglite.Config {
+	cfg := tglite.Config{
+		AppID:   d.cfg.AppID,
+		AppHash: d.cfg.AppHash,
+		Device:  Device(d.cfg.Version),
+		Store:   store,
+		Logger:  d.cfg.Log,
+		Limits:  tglite.Limits{MaxFloodWait: MaxFloodWait},
 	}
+	if d.cfg.Options != nil {
+		d.cfg.Options(&cfg)
+	}
+	cfg.Dial = markDial(cfg.Dial)
+	return cfg
 }
 
 // Dial implements Dialer.
-func (d *GotdDialer) Dial(ctx context.Context, storage session.Storage) (Conn, error) {
-	waiter := floodwait.NewWaiter().WithMaxWait(floodMaxWait).WithMaxRetries(floodMaxRetries).WithExempt(loginMethods...)
-	opts := d.options(storage)
-	opts.Middlewares = []telegram.Middleware{waiter, ratelimit.New(rate.Every(300*time.Millisecond), 2)}
-	if d.cfg.Options != nil {
-		d.cfg.Options(&opts)
+func (d *TgliteDialer) Dial(ctx context.Context, store tglite.SessionStore) (Conn, error) {
+	client, err := tglite.New(d.config(store))
+	if err != nil {
+		return nil, err
 	}
-	client := telegram.NewClient(d.cfg.AppID, d.cfg.AppHash, opts)
-
-	runCtx, cancel := context.WithCancel(context.Background())
-	c := &conn{client: client, cancel: cancel, stop: make(chan struct{}), done: make(chan struct{})}
-	ready := make(chan struct{})
+	c := &conn{Client: client, stop: make(chan struct{}), done: make(chan struct{})}
+	running := make(chan struct{})
 	go func() {
 		defer close(c.done)
-		defer cancel()
-		c.err = waiter.Run(runCtx, func(ctx context.Context) error {
-			return client.Run(ctx, func(ctx context.Context) error {
-				close(ready)
-				select {
-				case <-c.stop:
-					return nil
-				case <-ctx.Done():
-					return ctx.Err()
-				}
-			})
+		// The client lives until Close, not as long as ctx: ctx bounds only the start.
+		c.err = client.Run(context.WithoutCancel(ctx), func(context.Context) error {
+			close(running)
+			<-c.stop
+			return nil
 		})
 	}()
-
-	timer := time.NewTimer(d.cfg.ReadyTimeout)
-	defer timer.Stop()
 	select {
-	case <-ready:
+	case <-running:
 		return c, nil
 	case <-c.done:
-		return nil, fmt.Errorf("tgclient: the client stopped before it connected: %w", c.err)
+		return nil, fmt.Errorf("tgclient: the client did not start: %w", c.err)
 	case <-ctx.Done():
-		c.abort()
+		c.Close()
 		return nil, ctx.Err()
-	case <-timer.C:
-		c.abort()
-		return nil, ErrNotReady
 	}
 }
 
-// conn is a running gotd client.
+// conn is a running tglite client.
 type conn struct {
-	client *telegram.Client
-	cancel context.CancelFunc
-	stop   chan struct{}
-	done   chan struct{}
-	once   sync.Once
-	err    error // why Run returned, set before done is closed
+	*tglite.Client
+	stop chan struct{}
+	done chan struct{}
+	once sync.Once
+	err  error // why Run returned, set before done is closed
 }
 
-func (c *conn) API() *tg.Client       { return c.client.API() }
-func (c *conn) Auth() *auth.Client    { return c.client.Auth() }
 func (c *conn) Done() <-chan struct{} { return c.done }
-func (c *conn) LogOut(ctx context.Context) error {
-	_, err := c.client.LogOut(ctx)
-	return err
-}
 
-// abort stops a client that never connected.
-func (c *conn) abort() {
-	c.cancel()
+// Close implements Conn. Run then closes the connections and saves the session (bounded by tglite).
+func (c *conn) Close() {
+	c.once.Do(func() { close(c.stop) })
 	<-c.done
 }
 
-// Close implements Conn: the client returns from its Run callback; if it does not stop in time, its context is
-// cancelled.
-func (c *conn) Close() {
-	c.once.Do(func() { close(c.stop) })
-	t := time.NewTimer(stopTimeout)
-	defer t.Stop()
-	select {
-	case <-c.done:
-	case <-t.C:
-		c.cancel()
-		<-c.done
+// dialError marks a connection that could not be opened.
+type dialError struct{ err error }
+
+func (e *dialError) Error() string        { return e.err.Error() }
+func (e *dialError) Unwrap() error        { return e.err }
+func (e *dialError) Is(target error) bool { return target == ErrNotReached }
+
+// markDial wraps dial (a net.Dialer when nil) so that its failures are ErrNotReached.
+func markDial(dial tglite.DialFunc) tglite.DialFunc {
+	if dial == nil {
+		dial = (&net.Dialer{}).DialContext
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := dial(ctx, network, addr)
+		if err != nil {
+			return nil, &dialError{err: err}
+		}
+		return c, nil
 	}
 }

@@ -21,7 +21,7 @@ import (
 
 func TestMain(m *testing.M) { os.Exit(testmongo.Main(m)) }
 
-// TestMarkerMongo is the marker test with the real gotd client and the Mongo store: every document of the module's
+// TestMarkerMongo is the marker test with a real key exchange and the Mongo store: every document of the module's
 // database is searched.
 func TestMarkerMongo(t *testing.T) {
 	ctx := context.Background()
@@ -52,5 +52,5 @@ func TestMarkerMongo(t *testing.T) {
 		}
 		return out
 	}
-	markerLogin(t, newRig(t, rigOptions{mtproto: true, store: st, dump: dump}))
+	markerLogin(t, newRig(t, rigOptions{exchange: true, store: st, dump: dump}))
 }

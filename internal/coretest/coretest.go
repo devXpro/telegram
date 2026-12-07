@@ -1,13 +1,17 @@
-// Package coretest holds what the module's tests share: a clock to move, a random KEK and sealing keys made once
-// per test binary (an RSA 3072 key takes a while to make).
+// Package coretest holds what the module's tests share: a clock to move, a random KEK, sealing keys made once per
+// test binary (an RSA 3072 key takes a while to make), and a Dialer that counts the Telegram clients.
 package coretest
 
 import (
+	"context"
 	"crypto/rand"
 	"sync"
 	"time"
 
 	"github.com/devXpro/family-hub/pkg/contract/sealed"
+
+	"github.com/devXpro/telegram/internal/tgclient"
+	"github.com/devXpro/telegram/pkg/tglite"
 )
 
 // Clock is a clock a test moves by hand.
@@ -69,4 +73,73 @@ func SealKeys() func() (*sealed.KeyPair, error) {
 		i++
 		return k, nil
 	}
+}
+
+// Dialer counts the clients a tgclient.Dialer starts and how many of them run at once.
+type Dialer struct {
+	Next tgclient.Dialer
+
+	mu      sync.Mutex
+	dials   int
+	conns   []tgclient.Conn
+	maxOpen int
+}
+
+var _ tgclient.Dialer = (*Dialer)(nil)
+
+// Dial implements tgclient.Dialer.
+func (d *Dialer) Dial(ctx context.Context, store tglite.SessionStore) (tgclient.Conn, error) {
+	d.mu.Lock()
+	next := d.Next
+	d.mu.Unlock()
+	c, err := next.Dial(ctx, store)
+	if err != nil {
+		return nil, err
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.dials++
+	d.conns = append(d.conns, c)
+	d.maxOpen = max(d.maxOpen, d.openLocked())
+	return c, nil
+}
+
+func (d *Dialer) openLocked() int {
+	n := 0
+	for _, c := range d.conns {
+		select {
+		case <-c.Done():
+		default:
+			n++
+		}
+	}
+	return n
+}
+
+// Dials counts the clients started so far.
+func (d *Dialer) Dials() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.dials
+}
+
+// Open counts the clients that run now.
+func (d *Dialer) Open() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.openLocked()
+}
+
+// MaxOpen is the most clients that ran at once.
+func (d *Dialer) MaxOpen() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.maxOpen
+}
+
+// SetNext replaces the dialer behind d (a restarted module's), keeping the counts.
+func (d *Dialer) SetNext(next tgclient.Dialer) {
+	d.mu.Lock()
+	d.Next = next
+	d.mu.Unlock()
 }

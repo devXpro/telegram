@@ -12,8 +12,8 @@ import (
 )
 
 // erase ends c's Telegram session (a log out on Telegram's side: best effort, bounded) and forgets everything of
-// them: the pending login, the client, the drafts, and the stored record with the wrapped key. Called with
-// p.setup held.
+// them: the pending login, the client, the drafts, and the stored record with the wrapped key, the session and the
+// peer cache. Called with p.setup held.
 func (s *Service) erase(ctx context.Context, c Caller, p *person) error {
 	p.start.Lock()
 	defer p.start.Unlock()
@@ -37,13 +37,14 @@ func (s *Service) erase(ctx context.Context, c Caller, p *person) error {
 		if l != nil {
 			l.conn.Close()
 		}
-		s.logOutStored(lctx, c)
+		s.logOutStored(lctx, c, p)
 	}
 	return s.st.Delete(ctx, c.Acc, c.Sub)
 }
 
-// logOutStored starts a client with c's stored session only to log it out.
-func (s *Service) logOutStored(ctx context.Context, c Caller) {
+// logOutStored starts a client with c's stored session only to log it out. Called with p.start held: the client is
+// the person's one client while it runs.
+func (s *Service) logOutStored(ctx context.Context, c Caller, p *person) {
 	if s.cfg.Dialer == nil {
 		return
 	}
@@ -61,7 +62,7 @@ func (s *Service) logOutStored(ctx context.Context, c Caller) {
 		s.log.Warn("a stored session cannot be opened to log it out", zap.Error(err))
 		return
 	}
-	conn, err := s.cfg.Dialer.Dial(ctx, &sessionStore{data: data}) // memory only: the record goes next
+	conn, err := s.startClient(ctx, p, &sessionStore{data: data}) // memory only: the record goes next
 	if err != nil {
 		s.log.Warn("a client to log out did not start", zap.Error(err))
 		return

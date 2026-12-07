@@ -1,12 +1,16 @@
 // Package core is the module's logic: the login steps of the hub's setup form, a live Telegram client per person
-// started on demand, the person's chats, messages, drafts and sends, and the erasure of a person or a family.
+// started on demand, the person's chats, messages, media, drafts and sends, and the erasure of a person or a family.
 //
 // Each person reaches only their own Telegram: everything is keyed by the verified identity of the request (account
 // and person), never by a parameter. What is kept in memory only: the pending login (its client, the phone number
-// and the code hash), the live clients, the chat list with its access hashes, the drafts. What is stored: the
-// person's data key wrapped by the KEK, their MTProto session and their account's id and name, both sealed with the
-// data key, and the state of the connection. The cloud password exists in clear only for the one request that
-// checks it.
+// and the sent code), the live clients, the chat list, the drafts with their attachments. What is stored: the
+// person's data key wrapped by the KEK, their MTProto session, their account's id and name and their peer cache (the
+// access hashes of the users and chats they met), all three sealed with the data key, and the state of the
+// connection. The cloud password exists in clear only for the one request that checks it.
+//
+// A person has at most one Telegram client in the process at a time: a pending login's, the live one, or one that
+// logs a stored session out. A new client of a person starts only after the previous one stopped, so two clients
+// never share a session (Telegram ends a session it sees used from two places at once, AUTH_KEY_DUPLICATED).
 package core
 
 import (
@@ -21,10 +25,12 @@ import (
 
 	"github.com/devXpro/family-hub/pkg/contract/sealed"
 	"go.uber.org/zap"
+	"golang.org/x/time/rate"
 
 	"github.com/devXpro/telegram/internal/store"
 	"github.com/devXpro/telegram/internal/tgclient"
 	"github.com/devXpro/telegram/internal/vault"
+	"github.com/devXpro/telegram/pkg/tglite"
 )
 
 // Defaults of a Service.
@@ -46,14 +52,27 @@ const (
 	// DefaultPasswordsPerHour is the cloud password tries per person per hour (too_many_passwords after them).
 	DefaultPasswordsPerHour = 5
 
+	// DefaultMaxClients bounds the people whose Telegram clients run at once (a pending login's counts: the module
+	// asks at most DefaultCodesPerModule codes an hour); a new one stops the least recently used idle client of
+	// someone else, or is refused when every client is busy.
+	DefaultMaxClients = 32
+	// DefaultReadEvery and DefaultReadBurst pace a person's reads (chat list pages, history, search, messages by
+	// id): about one a second, a few at once.
+	DefaultReadEvery = time.Second
+	DefaultReadBurst = 5
+	// DefaultSendGap is the least time between two sends of a person into one chat.
+	DefaultSendGap = time.Second
+
 	// ModuleID is the manifest's id, used for the sealed fields' label when HUB_MODULE_ID is not set.
 	ModuleID = "telegram"
 
 	sweepEvery    = 30 * time.Second
-	callTimeout   = 30 * time.Second // one Telegram request
+	callTimeout   = 30 * time.Second // one tool call's Telegram requests
+	fileTimeout   = 2 * time.Minute  // a tool call that downloads or uploads a file
 	startTimeout  = 30 * time.Second // a client start
 	logoutTimeout = 15 * time.Second // a log out while a person is erased
 	maxDrafts     = 20               // drafts kept per person; the oldest goes first
+	maxFileDrafts = 3                // drafts with an inline file kept per person; the oldest goes first
 )
 
 // Caller is the person a request is for: only ever the verified identity of the request.
@@ -91,6 +110,8 @@ type Config struct {
 	LoginTTL, IdleStop, DraftTTL, KeyRotate, KeyGrace           time.Duration
 	SendsPerHour, CodesPerHour, CodesPerAccount, CodesPerNumber int
 	CodesPerModule, WrongCodes, PasswordsPerHour                int
+	MaxClients, ReadBurst                                       int
+	ReadEvery, SendGap                                          time.Duration
 }
 
 // Service is the module's logic.
@@ -113,10 +134,10 @@ type Service struct {
 	byNumber  map[[sha256.Size]byte][]time.Time
 }
 
-// person is what the module holds in memory for one person.
+// person is what the module holds in memory for one person. Lock order: Service.mu, then person.mu.
 type person struct {
 	setup sync.Mutex // one setup change at a time: a login step, a disconnect, an erasure
-	start sync.Mutex // one client start at a time
+	start sync.Mutex // one client start at a time (registry.go)
 
 	mu        sync.Mutex
 	login     *pending
@@ -127,6 +148,16 @@ type person struct {
 	passwords []time.Time // cloud password tries of the last hour
 	// fail is why the last Telegram call failed, "" after one that worked: for the status.
 	fail string
+	// conn is the person's last client: it runs, or it stops, until its Done is closed; dialing is set while a client
+	// starts. See registry.go.
+	conn    tgclient.Conn
+	dialing bool
+	// sentAt is when the person last sent into each chat (DefaultSendGap).
+	sentAt map[tglite.Peer]time.Time
+
+	// reads paces the person's reads; files lets one download or upload run at a time.
+	reads *rate.Limiter
+	files chan struct{}
 }
 
 // New returns a Service.
@@ -152,7 +183,8 @@ func New(cfg Config) (*Service, error) {
 		def time.Duration
 	}{
 		{&cfg.LoginTTL, DefaultLoginTTL}, {&cfg.IdleStop, DefaultIdleStop}, {&cfg.DraftTTL, DefaultDraftTTL},
-		{&cfg.KeyRotate, DefaultKeyRotate}, {&cfg.KeyGrace, DefaultKeyGrace},
+		{&cfg.KeyRotate, DefaultKeyRotate}, {&cfg.KeyGrace, DefaultKeyGrace}, {&cfg.ReadEvery, DefaultReadEvery},
+		{&cfg.SendGap, DefaultSendGap},
 	}
 	for _, d := range durations {
 		if *d.v <= 0 {
@@ -166,7 +198,8 @@ func New(cfg Config) (*Service, error) {
 		{&cfg.SendsPerHour, DefaultSendsPerHour}, {&cfg.CodesPerHour, DefaultCodesPerHour},
 		{&cfg.CodesPerAccount, DefaultCodesPerAccount}, {&cfg.CodesPerNumber, DefaultCodesPerNumber},
 		{&cfg.CodesPerModule, DefaultCodesPerModule}, {&cfg.WrongCodes, DefaultWrongCodes},
-		{&cfg.PasswordsPerHour, DefaultPasswordsPerHour},
+		{&cfg.PasswordsPerHour, DefaultPasswordsPerHour}, {&cfg.MaxClients, DefaultMaxClients},
+		{&cfg.ReadBurst, DefaultReadBurst},
 	}
 	for _, n := range counts {
 		if *n.v <= 0 {
@@ -192,7 +225,8 @@ func (s *Service) person(c Caller) *person {
 	defer s.mu.Unlock()
 	p, ok := s.people[c]
 	if !ok {
-		p = &person{drafts: map[string]*draft{}}
+		p = &person{drafts: map[string]*draft{}, sentAt: map[tglite.Peer]time.Time{},
+			reads: rate.NewLimiter(rate.Every(s.cfg.ReadEvery), s.cfg.ReadBurst), files: make(chan struct{}, 1)}
 		s.people[c] = p
 	}
 	return p
@@ -258,6 +292,11 @@ func (s *Service) Sweep() {
 		p.sends = recent(p.sends, now)
 		p.codes = recent(p.codes, now)
 		p.passwords = recent(p.passwords, now)
+		for peer, at := range p.sentAt { // on the real clock, as sendTurn
+			if time.Since(at) >= time.Minute {
+				delete(p.sentAt, peer)
+			}
+		}
 		p.mu.Unlock()
 	}
 	s.mu.Unlock()

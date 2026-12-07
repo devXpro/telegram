@@ -7,23 +7,25 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/tgerr"
 	"go.uber.org/zap"
 
 	"github.com/devXpro/telegram/internal/store"
 	"github.com/devXpro/telegram/internal/tgclient"
 	"github.com/devXpro/telegram/internal/vault"
+	"github.com/devXpro/telegram/pkg/tglite"
 )
 
-// live is a person's running client, started on their first call and stopped after IdleStop without one.
+// live is a person's running client, started on their first call and stopped after IdleStop without one, with the
+// person's Messenger over it (the person's peer cache, the module's pace).
 type live struct {
 	conn  tgclient.Conn
+	msgr  *tglite.Messenger
 	self  self
 	inUse int
 	last  time.Time
-	// chats is the person's chat list with the access hashes, loaded on first need (nil until then); learned are the
-	// chats met in search results beyond it. Both in memory only, under person.mu.
+	// chats is the person's chat list, loaded on first need (nil until then); learned are the chats met in search
+	// results beyond it. Both in memory only, under person.mu.
 	chats   *chatList
 	learned map[string]*chat
 }
@@ -70,8 +72,8 @@ func (s *Service) box(c Caller, wrapped []byte) (*vault.Box, error) {
 	return vault.NewBox(key, c.Acc, c.Sub)
 }
 
-// writeThrough stores every later session write of a connected person, sealed. A failed write is logged and does
-// not stop the client: the session in its memory stays right, and the next write stores it.
+// writeThrough stores every later session save of a connected person, sealed. A failed write is logged and does
+// not stop the client: the session in its memory stays right, and the next save stores it.
 func (s *Service) writeThrough(c Caller, box *vault.Box) func(context.Context, []byte) error {
 	return func(ctx context.Context, data []byte) error {
 		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -81,6 +83,16 @@ func (s *Service) writeThrough(c Caller, box *vault.Box) func(context.Context, [
 		}
 		return nil
 	}
+}
+
+// newLive makes the live client of a connected person over conn: their Messenger with their peer cache.
+func (s *Service) newLive(c Caller, p *person, conn tgclient.Conn, box *vault.Box, me self) *live {
+	peers := tglite.NewPeers(&peerStore{s: s, c: c, box: box})
+	if me.ID != 0 {
+		peers.SetSelf(me.ID)
+	}
+	return &live{conn: conn, self: me, last: s.now(),
+		msgr: tglite.NewMessenger(paced{Invoker: conn, p: p}, peers, s.log.Named("tglite"))}
 }
 
 // Refusals of the tools.
@@ -101,6 +113,11 @@ func (s *Service) ended() error {
 
 func unreachable() error {
 	return &Error{Code: "unavailable", Words: "Telegram did not answer. Try again in a minute."}
+}
+
+func protected() error {
+	return &Error{Code: "protected", Words: "This chat or message restricts saving content (Telegram's \"Restrict " +
+		"saving content\"): its media cannot be downloaded or sent on, and the module respects that."}
 }
 
 // client returns c's running client, starting one with the stored session when there is none; call release when
@@ -142,13 +159,17 @@ func (s *Service) client(ctx context.Context, c Caller, p *person) (l *live, rel
 	}
 	sctx, cancel := context.WithTimeout(ctx, startTimeout)
 	defer cancel()
-	conn, err := s.cfg.Dialer.Dial(sctx, &sessionStore{data: data, persist: s.writeThrough(c, box)})
-	if err != nil {
+	conn, err := s.startClient(sctx, p, &sessionStore{data: data, persist: s.writeThrough(c, box)})
+	switch {
+	case errors.Is(err, errBusy):
+		return nil, nil, busy()
+	case err != nil:
 		s.log.Warn("a client did not start", zap.Error(err))
 		p.failed("unreachable")
 		return nil, nil, unreachable()
 	}
-	l = &live{conn: conn, self: me, inUse: 1, last: s.now()}
+	l = s.newLive(c, p, conn, box, me)
+	l.inUse = 1
 	p.mu.Lock()
 	p.live = l
 	p.mu.Unlock()
@@ -161,19 +182,27 @@ func (p *person) failed(why string) {
 	p.mu.Unlock()
 }
 
-// call runs f with c's client and turns what fails into the words the person hears.
+// call runs f with c's client within callTimeout and turns what fails into the words the person hears.
 func (s *Service) call(ctx context.Context, c Caller, f func(ctx context.Context, p *person, l *live) (string, error)) (string, error) {
+	return run(ctx, s, c, callTimeout, f)
+}
+
+// run runs f with c's client within timeout and turns what fails into the words the person hears.
+func run[T any](ctx context.Context, s *Service, c Caller, timeout time.Duration,
+	f func(ctx context.Context, p *person, l *live) (T, error),
+) (T, error) {
+	var zero T
 	p := s.person(c)
 	l, release, err := s.client(ctx, c, p)
 	if err != nil {
-		return "", err
+		return zero, err
 	}
 	defer release()
-	cctx, cancel := context.WithTimeout(ctx, callTimeout)
+	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	out, err := f(cctx, p, l)
 	if err != nil {
-		return "", s.telegramErr(c, p, err)
+		return zero, s.telegramErr(c, p, err)
 	}
 	p.failed("")
 	return out, nil
@@ -181,17 +210,29 @@ func (s *Service) call(ctx context.Context, c Caller, f func(ctx context.Context
 
 // telegramErr turns the error of a Telegram call into a refusal; a session that Telegram ended is marked revoked.
 func (s *Service) telegramErr(c Caller, p *person, err error) error {
-	var e *Error
-	if errors.As(err, &e) {
+	var (
+		e     *Error
+		flood *tglite.FloodWaitError
+	)
+	switch {
+	case errors.As(err, &e):
 		return e
-	}
-	if telegram.IsAuthLost(err) {
+	case errors.Is(err, tglite.ErrSessionRevoked):
+		if errors.Is(err, tglite.ErrAuthKeyDuplicated) {
+			s.log.Error("Telegram saw a person's session used from two places at once and ended it")
+		}
 		s.revoke(c, p)
 		return s.ended()
-	}
-	if d, ok := tgerr.AsFloodWait(err); ok {
+	case errors.As(err, &flood):
 		return &Error{Code: "flood_wait", Words: fmt.Sprintf("Telegram asks to wait %s before more requests like "+
-			"this one. Try again then.", d.Round(time.Second))}
+			"this one. Try again then.", flood.Wait.Round(time.Second))}
+	case errors.Is(err, errPaced):
+		return &Error{Code: "busy", Words: "Too many Telegram requests at once. Try again in a few seconds."}
+	case errors.Is(err, tglite.ErrProtectedContent):
+		return protected()
+	case errors.Is(err, tglite.ErrUnknownPeer):
+		return &Error{Code: "unknown_chat", Words: "Telegram does not know that chat for your account now. List your " +
+			"chats with telegram_chats and use a ref it shows."}
 	}
 	if rpc, ok := tgerr.As(err); ok {
 		return &Error{Code: "telegram_refused", Words: "Telegram refused the request (" + rpc.Type + ")."}

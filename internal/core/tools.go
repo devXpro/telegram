@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -11,14 +12,15 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/gotd/td/telegram/message/peer"
-	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
+
+	"github.com/devXpro/telegram/pkg/tglite"
 )
 
 // Limits of the tools.
 const (
 	maxText       = 4096 // Telegram's longest message
+	maxCaption    = 1024 // Telegram's longest caption of a photo or file (caption_length_limit_default)
 	readDefault   = 30
 	readMax       = 100
 	searchDefault = 20
@@ -106,16 +108,6 @@ func bound(n, def, maxN int) int {
 	return n
 }
 
-// result is the messages of a history or search answer, with their entities.
-func result(r tg.MessagesMessagesClass) ([]tg.MessageClass, peer.Entities) {
-	m, ok := r.AsModified()
-	if !ok {
-		return nil, peer.NewEntities(nil, nil, nil)
-	}
-	users, chats := tg.UserClassArray(m.GetUsers()), tg.ChatClassArray(m.GetChats())
-	return m.GetMessages(), peer.NewEntities(users.UserToMap(), chats.ChatToMap(), chats.ChannelToMap())
-}
-
 // Read returns a chat's messages, oldest first: the latest limit, or the limit before message id before. Reading
 // never marks anything read.
 func (s *Service) Read(ctx context.Context, c Caller, ref string, before, limit int) (string, error) {
@@ -128,12 +120,10 @@ func (s *Service) Read(ctx context.Context, c Caller, ref string, before, limit 
 		if err != nil {
 			return "", err
 		}
-		r, err := l.conn.API().MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{Peer: ch.peer, OffsetID: before,
-			Limit: limit})
+		page, err := l.msgr.History(ctx, ch.peer, tglite.HistoryQuery{OffsetID: before, Limit: limit})
 		if err != nil {
 			return "", err
 		}
-		msgs, ent := result(r)
 		head := struct {
 			Chat       chatRef `json:"chat"`
 			Order      string  `json:"order"`
@@ -142,17 +132,17 @@ func (s *Service) Read(ctx context.Context, c Caller, ref string, before, limit 
 			Older      string  `json:"older,omitempty"`
 		}{Chat: chatRef{Ref: ch.ref, Kind: ch.kind, Title: ch.title}, Order: "oldest first", Times: "Europe/Warsaw",
 			ReadStatus: "unchanged: reading does not mark messages read"}
-		items := make([]message, 0, len(msgs))
+		items := make([]message, 0, len(page.Messages))
 		oldest := 0
-		for _, msg := range slices.Backward(msgs) {
-			if m, ok := s.message(msg, ent, l.self); ok {
+		for _, msg := range slices.Backward(page.Messages) {
+			if m, ok := s.message(msg, page.Entities, l.self); ok {
 				items = append(items, m)
 			}
-			if id := msg.GetID(); oldest == 0 || id < oldest {
-				oldest = id
+			if oldest == 0 || msg.ID < oldest {
+				oldest = msg.ID
 			}
 		}
-		if len(msgs) == limit {
+		if len(page.Messages) == limit {
 			head.Older = fmt.Sprintf("telegram_read with before=%d", oldest)
 		}
 		return listing(head, "messages", items), nil
@@ -167,43 +157,34 @@ func (s *Service) Search(ctx context.Context, c Caller, query, ref string, limit
 	}
 	limit = bound(limit, searchDefault, searchMax)
 	return s.call(ctx, c, func(ctx context.Context, p *person, l *live) (string, error) {
-		var (
-			r   tg.MessagesMessagesClass
-			err error
-		)
 		head := struct {
 			In    string   `json:"in"`
 			Chat  *chatRef `json:"chat,omitempty"`
 			Order string   `json:"order"`
 			Times string   `json:"times"`
 		}{In: "all chats", Order: "newest first", Times: "Europe/Warsaw"}
+		q := tglite.SearchQuery{Query: query, Limit: limit}
 		if ref != "" {
-			ch, cerr := s.chat(ctx, p, l, ref)
-			if cerr != nil {
-				return "", cerr
+			ch, err := s.chat(ctx, p, l, ref)
+			if err != nil {
+				return "", err
 			}
 			head.In, head.Chat = "one chat", &chatRef{Ref: ch.ref, Kind: ch.kind, Title: ch.title}
-			r, err = l.conn.API().MessagesSearch(ctx, &tg.MessagesSearchRequest{Peer: ch.peer, Q: query,
-				Filter: &tg.InputMessagesFilterEmpty{}, Limit: limit})
-		} else {
-			r, err = l.conn.API().MessagesSearchGlobal(ctx, &tg.MessagesSearchGlobalRequest{Q: query,
-				Filter: &tg.InputMessagesFilterEmpty{}, OffsetPeer: &tg.InputPeerEmpty{}, Limit: limit})
+			q.Peer = ch.peer
 		}
+		page, err := l.msgr.Search(ctx, q)
 		if err != nil {
 			return "", err
 		}
-		msgs, ent := result(r)
-		learn(p, l, msgs, ent)
-		items := make([]message, 0, len(msgs))
-		for _, msg := range msgs {
-			m, ok := s.message(msg, ent, l.self)
+		learn(p, l, page.Messages, page.Entities)
+		items := make([]message, 0, len(page.Messages))
+		for _, msg := range page.Messages {
+			m, ok := s.message(msg, page.Entities, l.self)
 			if !ok {
 				continue
 			}
-			if ref == "" {
-				if pm, isMsg := msg.(*tg.Message); isMsg {
-					m.Chat = &chatRef{Ref: refOf(pm.PeerID), Title: peerName(ent, pm.PeerID, l.self)}
-				}
+			if ref == "" && msg.Kind == tglite.MessageRegular {
+				m.Chat = &chatRef{Ref: msg.Peer.Ref(), Title: peerName(page.Entities, msg.Peer, l.self)}
 			}
 			items = append(items, m)
 		}
@@ -211,14 +192,27 @@ func (s *Service) Search(ctx context.Context, c Caller, query, ref string, limit
 	})
 }
 
-// draft is a message prepared for one person, sent only on their yes. In memory only.
+// Draft is a message to prepare: telegram_prepare_message.
+type Draft struct {
+	Chat    string // the chat's ref
+	Text    string // the message, or the attachment's caption
+	ReplyTo int
+	// NoPreview sends a text without a link preview (link_preview false).
+	NoPreview bool
+	// Attach is the attachment, nil for none.
+	Attach *Attach
+}
+
+// draft is a message prepared for one person, sent only on their yes. In memory only, with its attachment.
 type draft struct {
-	id       string
-	chat     *chat
-	text     string
-	replyTo  int
-	randomID int64 // sent with the message: a send repeated after a lost answer is not doubled
-	made     time.Time
+	id        string
+	chat      *chat
+	text      string
+	replyTo   int
+	noPreview bool
+	att       *attachment
+	randomID  int64 // sent with the message: a send repeated after a lost answer is not doubled
+	made      time.Time
 }
 
 func randomID() int64 {
@@ -227,48 +221,102 @@ func randomID() int64 {
 	return int64(binary.LittleEndian.Uint64(b[:]) >> 1) // 63 random bits: never negative
 }
 
-// Prepare makes a draft of a new message or a reply into one of the person's chats.
-func (s *Service) Prepare(ctx context.Context, c Caller, ref, text string, replyTo int) (string, error) {
+// Prepare makes a draft of a new message or a reply, with an attachment or not, into one of the person's chats.
+func (s *Service) Prepare(ctx context.Context, c Caller, in Draft) (string, error) {
+	text := in.Text
+	limit, what := maxText, "A Telegram message"
+	if in.Attach != nil {
+		limit, what = maxCaption, "The caption of a photo or file"
+	}
 	switch {
-	case strings.TrimSpace(text) == "":
+	case in.Attach == nil && strings.TrimSpace(text) == "":
 		return "", &Error{Code: "empty", Words: "The message has no text."}
-	case utf8.RuneCountInString(text) > maxText:
-		return "", &Error{Code: "too_long", Words: fmt.Sprintf("A Telegram message has at most %d characters.", maxText)}
-	case replyTo < 0:
+	case utf8.RuneCountInString(text) > limit:
+		return "", &Error{Code: "too_long", Words: fmt.Sprintf("%s has at most %d characters.", what, limit)}
+	case in.ReplyTo < 0:
 		return "", &Error{Code: "bad_reply", Words: "reply_to is a message id from telegram_read."}
 	}
+	att, err := s.checkAttach(in.Attach)
+	if err != nil {
+		return "", err
+	}
 	return s.call(ctx, c, func(ctx context.Context, p *person, l *live) (string, error) {
-		ch, err := s.chat(ctx, p, l, ref)
+		ch, err := s.chat(ctx, p, l, in.Chat)
 		if err != nil {
 			return "", err
 		}
 		if !ch.canPost {
 			return "", &Error{Code: "cannot_post", Words: "You cannot post in the channel " + ch.title + "."}
 		}
-		d := &draft{id: "d_" + strings.ToLower(rand.Text()[:10]), chat: ch, text: text, replyTo: replyTo,
-			randomID: randomID(), made: s.now()}
-		p.mu.Lock()
-		if len(p.drafts) >= maxDrafts {
-			var oldest *draft
-			for _, o := range p.drafts {
-				if oldest == nil || o.made.Before(oldest.made) {
-					oldest = o
-				}
+		if att != nil && att.kind == attachMediaRef {
+			if err := s.resolveSource(ctx, p, l, att); err != nil {
+				return "", err
 			}
-			delete(p.drafts, oldest.id)
 		}
-		p.drafts[d.id] = d
-		p.mu.Unlock()
-		var b strings.Builder
-		fmt.Fprintf(&b, "Draft %s, not sent.\nTo: %s (%s, %s)\n", d.id, ch.title, ch.kind, ch.ref)
-		if replyTo > 0 {
-			fmt.Fprintf(&b, "As a reply to message #%d\n", replyTo)
-		}
-		b.WriteString("Text:\n" + text + "\n\n")
-		fmt.Fprintf(&b, "Show the person this recipient and text exactly, and call telegram_send_prepared with draft "+
-			"%s only after they say yes. The draft expires in %d minutes.", d.id, int(s.cfg.DraftTTL.Minutes()))
-		return b.String(), nil
+		d := &draft{id: "d_" + strings.ToLower(rand.Text()[:10]), chat: ch, text: text, replyTo: in.ReplyTo,
+			noPreview: in.NoPreview && att == nil, att: att, randomID: randomID(), made: s.now()}
+		p.keepDraft(d)
+		return s.draftText(d), nil
 	})
+}
+
+// keepDraft keeps d among p's drafts: the oldest goes first beyond maxDrafts, and beyond maxFileDrafts drafts that
+// hold a file's bytes.
+func (p *person) keepDraft(d *draft) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	oldest := func(match func(*draft) bool) *draft {
+		var o *draft
+		for _, x := range p.drafts {
+			if match(x) && (o == nil || x.made.Before(o.made)) {
+				o = x
+			}
+		}
+		return o
+	}
+	if d.att.holdsBytes() {
+		files := 0
+		for _, x := range p.drafts {
+			if x.att.holdsBytes() {
+				files++
+			}
+		}
+		if files >= maxFileDrafts {
+			delete(p.drafts, oldest(func(x *draft) bool { return x.att.holdsBytes() }).id)
+		}
+	}
+	if len(p.drafts) >= maxDrafts {
+		delete(p.drafts, oldest(func(*draft) bool { return true }).id)
+	}
+	p.drafts[d.id] = d
+}
+
+// draftText shows the person a draft: the recipient, the text and the attachment, exactly as they go out.
+func (s *Service) draftText(d *draft) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Draft %s, not sent.\nTo: %s (%s, %s)\n", d.id, d.chat.title, d.chat.kind, d.chat.ref)
+	if d.replyTo > 0 {
+		fmt.Fprintf(&b, "As a reply to message #%d\n", d.replyTo)
+	}
+	if d.noPreview {
+		b.WriteString("Link preview: off\n")
+	}
+	if d.att != nil {
+		b.WriteString("Attachment: " + d.att.describe() + "\n")
+		if d.text == "" {
+			b.WriteString("Text: none, the attachment goes without a caption\n\n")
+		} else {
+			b.WriteString("Text (the caption):\n" + d.text + "\n\n")
+		}
+		fmt.Fprintf(&b, "Show the person this recipient, text and attachment exactly, and call "+
+			"telegram_send_prepared with draft %s only after they say yes. The draft expires in %d minutes.", d.id,
+			int(s.cfg.DraftTTL.Minutes()))
+		return b.String()
+	}
+	b.WriteString("Text:\n" + d.text + "\n\n")
+	fmt.Fprintf(&b, "Show the person this recipient and text exactly, and call telegram_send_prepared with draft "+
+		"%s only after they say yes. The draft expires in %d minutes.", d.id, int(s.cfg.DraftTTL.Minutes()))
+	return b.String()
 }
 
 // takeDraft finds the person's draft id; a draft lives DraftTTL.
@@ -302,50 +350,65 @@ func (p *person) dropDraft(id string) {
 	p.mu.Unlock()
 }
 
-// Send sends a draft the person said yes to.
+// Send sends a draft the person said yes to: its text, its attachment, once (its random id).
 func (s *Service) Send(ctx context.Context, c Caller, id string) (string, error) {
-	return s.call(ctx, c, func(ctx context.Context, p *person, l *live) (string, error) {
+	timeout := callTimeout
+	if p := s.peek(c); p != nil {
+		p.mu.Lock()
+		if d := p.drafts[id]; d != nil && d.att != nil {
+			timeout = fileTimeout
+		}
+		p.mu.Unlock()
+	}
+	return run(ctx, s, c, timeout, func(ctx context.Context, p *person, l *live) (string, error) {
 		d, err := s.takeDraft(p, id)
 		if err != nil {
 			return "", err
 		}
-		req := &tg.MessagesSendMessageRequest{Peer: d.chat.peer, Message: d.text, RandomID: d.randomID}
-		if d.replyTo > 0 {
-			req.SetReplyTo(&tg.InputReplyToMessage{ReplyToMsgID: d.replyTo})
+		if err := s.sendTurn(ctx, p, d.chat.peer); err != nil {
+			return "", err
 		}
-		upd, err := l.conn.API().MessagesSendMessage(ctx, req)
+		out := tglite.Outgoing{Text: d.text, ReplyTo: d.replyTo, NoPreview: d.noPreview, RandomID: d.randomID}
+		var sent tglite.Sent
+		if d.att != nil {
+			sent, err = s.sendAttached(ctx, p, l, d, out)
+		} else {
+			sent, err = l.msgr.Send(ctx, d.chat.peer, out)
+		}
 		switch {
-		case tgerr.Is(err, "RANDOM_ID_DUPLICATE"):
+		case err == nil && sent.AlreadySent:
 			p.dropDraft(id)
 			return "Draft " + id + " was already sent to " + d.chat.title + ".", nil
 		case err != nil:
-			if rpc, ok := tgerr.As(err); ok && rpc.Code < 500 && rpc.Type != tgerr.ErrFloodWait {
-				p.dropDraft(id) // Telegram refused this message for good
+			if final(err) {
+				p.dropDraft(id) // this message will not go through as it is
 			}
 			return "", err
 		}
 		p.dropDraft(id)
 		msg := "Sent to " + d.chat.title + " (" + d.chat.ref + ")"
-		if mid := sentID(upd, d.randomID); mid != 0 {
-			msg += " as message #" + strconv.Itoa(mid)
+		if sent.ID != 0 {
+			msg += " as message #" + strconv.Itoa(sent.ID)
 		}
 		return msg + ".", nil
 	})
 }
 
-// sentID is the id of the message a send made, 0 when the answer does not say.
-func sentID(u tg.UpdatesClass, rid int64) int {
-	switch u := u.(type) {
-	case *tg.UpdateShortSentMessage:
-		return u.ID
-	case *tg.Updates:
-		for _, x := range u.Updates {
-			if m, ok := x.(*tg.UpdateMessageID); ok && m.RandomID == rid {
-				return m.ID
-			}
-		}
+// final reports whether a send's error is for good: Telegram refused the message (not a flood wait, not its own
+// failure), or the module refused what it would send. Other errors leave the draft for another try.
+func final(err error) bool {
+	var (
+		e     *Error
+		flood *tglite.FloodWaitError
+	)
+	switch {
+	case errors.As(err, &e), errors.Is(err, tglite.ErrProtectedContent), errors.Is(err, tglite.ErrResendSource):
+		return true
+	case errors.As(err, &flood):
+		return false
 	}
-	return 0
+	rpc, ok := tgerr.As(err)
+	return ok && rpc.Code < 500
 }
 
 // MarkRead marks a chat read up to its last message: the senders see the read ticks.
@@ -367,13 +430,7 @@ func (s *Service) MarkRead(ctx context.Context, c Caller, ref string) (string, e
 		if ch == nil {
 			return "", &Error{Code: "unknown_chat", Words: "There is no chat " + ref + " among your chats."}
 		}
-		if in, ok := ch.peer.(*tg.InputPeerChannel); ok {
-			_, err = l.conn.API().ChannelsReadHistory(ctx, &tg.ChannelsReadHistoryRequest{
-				Channel: &tg.InputChannel{ChannelID: in.ChannelID, AccessHash: in.AccessHash}, MaxID: ch.top})
-		} else {
-			_, err = l.conn.API().MessagesReadHistory(ctx, &tg.MessagesReadHistoryRequest{Peer: ch.peer, MaxID: ch.top})
-		}
-		if err != nil {
+		if err := l.msgr.MarkRead(ctx, ch.peer, ch.top); err != nil {
 			return "", err
 		}
 		return "Marked " + ch.title + " (" + ch.ref + ") read: the senders see their messages as read.", nil

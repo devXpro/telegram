@@ -14,7 +14,9 @@ import (
 	"github.com/devXpro/telegram/internal/coretest"
 	"github.com/devXpro/telegram/internal/store"
 	"github.com/devXpro/telegram/internal/testlog"
-	"github.com/devXpro/telegram/internal/tgfake"
+	"github.com/devXpro/telegram/internal/tgclient"
+	"github.com/devXpro/telegram/pkg/tglite"
+	"github.com/devXpro/telegram/pkg/tglite/tglitetest"
 )
 
 const (
@@ -27,48 +29,61 @@ const (
 // start is the tests' clock start: 2026-12-06 20:00 UTC, 21:00 in Warsaw.
 var start = time.Date(2026, 12, 6, 20, 0, 0, 0, time.UTC)
 
+// harness is the module's core with real tglite clients of an in-memory Telegram.
 type harness struct {
 	t    *testing.T
-	fake *tgfake.Telegram
-	dial *tgfake.Dialer
+	fake *tglitetest.Telegram
+	dial *coretest.Dialer
 	st   *store.Memory
 	svc  *core.Service
 	clk  *coretest.Clock
 	logs *testlog.Buffer
 	c    core.Caller
 	kek  []byte
+	mods []func(*core.Config)
 }
 
 func newHarness(t *testing.T, mod ...func(*core.Config)) *harness {
 	t.Helper()
-	h := &harness{t: t, fake: tgfake.New(), st: store.NewMemory(), clk: coretest.NewClock(start),
-		c: core.Caller{Acc: acc, Sub: sub}, kek: coretest.KEK()}
+	h := &harness{t: t, fake: tglitetest.New(), st: store.NewMemory(), clk: coretest.NewClock(start),
+		c: core.Caller{Acc: acc, Sub: sub}, kek: coretest.KEK(), mods: mod}
 	h.fake.SetNow(h.clk.Now)
-	h.dial = tgfake.NewDialer(h.fake)
+	t.Cleanup(func() {
+		require.NoError(t, h.fake.Err(), "the fake's own faults")
+		require.Zero(t, h.fake.Refused(), "a client dialed off the fake's DCs")
+	})
+	h.svc = h.service()
+	return h
+}
+
+// service makes a Service over the harness's store, KEK, Telegram and clock, with a new log and dialer.
+func (h *harness) service() *core.Service {
 	log, logs := testlog.New()
 	h.logs = logs
+	d, err := tgclient.New(tgclient.Config{AppID: 4242, AppHash: "synthetic-app-hash", Version: "test", Log: log,
+		Options: func(cfg *tglite.Config) { h.fake.Configure(cfg) }})
+	require.NoError(h.t, err)
+	if h.dial == nil {
+		h.dial = &coretest.Dialer{Next: d}
+	} else {
+		h.dial.SetNext(d)
+	}
 	cfg := core.Config{Store: h.st, KEK: h.kek, Dialer: h.dial, Log: log, Module: "telegram", Issuer: issuer,
-		Now: h.clk.Now, NewSealKey: coretest.SealKeys()}
-	for _, m := range mod {
+		Now: h.clk.Now, NewSealKey: coretest.SealKeys(), ReadEvery: time.Microsecond, ReadBurst: 1000,
+		SendGap: time.Microsecond}
+	for _, m := range h.mods {
 		m(&cfg)
 	}
 	svc, err := core.New(cfg)
-	require.NoError(t, err)
-	t.Cleanup(svc.Close)
-	h.svc = svc
-	return h
+	require.NoError(h.t, err)
+	h.t.Cleanup(svc.Close)
+	return svc
 }
 
 // restart is a new Service on the same store, KEK, Telegram and clock: the module restarted.
 func (h *harness) restart() {
 	h.svc.Close()
-	log, logs := testlog.New()
-	h.logs = logs
-	svc, err := core.New(core.Config{Store: h.st, KEK: h.kek, Dialer: h.dial, Log: log, Module: "telegram",
-		Issuer: issuer, Now: h.clk.Now, NewSealKey: coretest.SealKeys()})
-	require.NoError(h.t, err)
-	h.t.Cleanup(svc.Close)
-	h.svc = svc
+	h.svc = h.service()
 }
 
 func (h *harness) ctx() context.Context {
@@ -101,7 +116,7 @@ func (h *harness) seal(st contract.SetupState, pw string) string {
 }
 
 // connect logs the harness's person in to account a, with its cloud password when it has one.
-func (h *harness) connect(a *tgfake.Account, password string) {
+func (h *harness) connect(a *tglitetest.Account, password string) {
 	h.t.Helper()
 	st := h.put(map[string]string{core.FieldPhone: "+" + a.Phone})
 	require.Equal(h.t, core.StepCode, st.Step, "error %q", st.Error)
@@ -111,6 +126,13 @@ func (h *harness) connect(a *tgfake.Account, password string) {
 	}
 	st = h.put(values)
 	require.True(h.t, st.Configured, "error %q", st.Error)
+}
+
+// unreachable makes Telegram unreachable while f runs.
+func (h *harness) unreachable(f func()) {
+	h.fake.SetUnreachable(true)
+	defer h.fake.SetUnreachable(false)
+	f()
 }
 
 // refusal is the code of a tool's refusal.
