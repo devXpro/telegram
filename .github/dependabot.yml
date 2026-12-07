@@ -1,0 +1,25 @@
+# Weekly update PRs, grouped, at most two open per ecosystem. Each one is reviewed like code: a changed pin (go.mod,
+# vendor/, an action SHA) changes what runs in CI and in the image.
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+    groups:
+      go-dependencies:
+        patterns: ["*"]
+    ignore:
+      # No automatic bump of gotd/td. pkg/tglite/internal/mtproto is a copy of gotd's mtproto package, reviewed by its
+      # diff against exactly v0.179.0 (pkg/tglite/internal/mtproto/UPSTREAM.md), and gotd's other packages are used
+      # at the same version. Bump it by hand: re-diff the copy first, then change the version in UPSTREAM.md.
+      - dependency-name: github.com/gotd/td
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+    groups:
+      actions:
+        patterns: ["*"]
