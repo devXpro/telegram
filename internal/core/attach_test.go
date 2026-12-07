@@ -231,3 +231,45 @@ func TestFileDraftsAreBounded(t *testing.T) {
 		w.send(d)
 	}
 }
+
+// TestMediaRefPinsTheFile (SR-tglite M1): a media_ref draft pins the photo or document it showed. A send whose
+// refetched message carries another file is refused (changed) and the draft dropped, also when the other file shows
+// up only at the retry after an expired file reference; a retry that finds the same file sends it.
+func TestMediaRefPinsTheFile(t *testing.T) {
+	w := newWorld(t)
+	jpeg := func(s string) []byte { return []byte("\xff\xd8\xff" + s) }
+	photo := w.fake.AddPhoto(tglitetest.PhotoSize{Type: "x", W: 800, H: 600, Data: jpeg("synthetic one")})
+	other := w.fake.AddPhoto(tglitetest.PhotoSize{Type: "x", W: 800, H: 600, Data: jpeg("synthetic two")})
+	id := w.fake.Say(w.a, w.bob.Peer(), w.bob, "", tglitetest.WithFile(photo))
+	ref := w.bobRef + "/" + strconv.Itoa(id)
+
+	// Edited to another photo between the draft and the send.
+	draft := w.prepare(w.famRef, "", &core.Attach{MediaRef: ref})
+	saved := *photo
+	*photo = *other
+	_, err := w.svc.Send(w.ctx(), w.c, draftID(t, draft))
+	require.Equal(t, "changed", refusal(t, err))
+	require.Contains(t, err.Error(), "The message's media changed since the draft")
+	_, err = w.svc.Send(w.ctx(), w.c, draftID(t, draft))
+	require.Equal(t, "no_draft", refusal(t, err), "the refused draft is dropped")
+	require.Zero(t, w.fake.Called("messages.sendMedia"))
+
+	// Edited while the send is retried after an expired file reference.
+	*photo = saved
+	draft = w.prepare(w.famRef, "", &core.Attach{MediaRef: ref})
+	w.fake.Fail("messages.sendMedia", tgerr.New(400, "FILE_REFERENCE_EXPIRED"))
+	w.fake.Before("messages.sendMedia", func() { *photo = *other })
+	_, err = w.svc.Send(w.ctx(), w.c, draftID(t, draft))
+	require.Equal(t, "changed", refusal(t, err))
+	require.Equal(t, 1, w.fake.Called("messages.sendMedia"), "the retry never goes out")
+
+	// The same file at the retry: it goes out, once.
+	*photo = saved
+	draft = w.prepare(w.famRef, "", &core.Attach{MediaRef: ref})
+	w.fake.Fail("messages.sendMedia", tgerr.New(400, "FILE_REFERENCE_EXPIRED"))
+	w.send(draft)
+	sent := w.fake.Sent()
+	require.Len(t, sent, 1)
+	require.Equal(t, saved.ID, sent[0].FileID)
+	require.Equal(t, 3, w.fake.Called("messages.sendMedia"))
+}

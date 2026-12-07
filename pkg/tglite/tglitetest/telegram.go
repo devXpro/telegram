@@ -212,6 +212,7 @@ type Telegram struct {
 	noSignup    map[string]bool
 	fails       map[string][]error
 	delays      map[string][]time.Duration
+	hooks       map[string][]func()
 	calls       []string
 	sent        []Sent
 	files       map[int64]*File
@@ -237,8 +238,8 @@ func New() *Telegram {
 		accounts: map[string]*Account{}, users: map[int64]*User{}, chats: map[int64]*Chat{},
 		channels: map[int64]*Chat{}, keys: map[int64]*authKey{}, sessions: map[int64]bool{},
 		logins: map[string]*login{}, codes: map[string]string{}, noSignup: map[string]bool{},
-		fails: map[string][]error{}, delays: map[string][]time.Duration{}, files: map[int64]*File{},
-		uploads: map[int64]*upload{},
+		fails: map[string][]error{}, delays: map[string][]time.Duration{}, hooks: map[string][]func(){},
+		files: map[int64]*File{}, uploads: map[int64]*upload{},
 		exports: map[int64]*export{}, conns: map[*serverConn]bool{},
 	}
 }
@@ -507,3 +508,24 @@ var serverKey = sync.OnceValue(func() *rsa.PrivateKey {
 	}
 	return k
 })
+
+// Before makes the next call of method run f first, after its delay and before the fake answers it (or fails it, see
+// Fail): a way to change the fake between two requests of a client, such as a message edited while a send is retried.
+// f runs on the fake's connection, without the fake's lock.
+func (t *Telegram) Before(method string, f func()) {
+	t.mu.Lock()
+	t.hooks[method] = append(t.hooks[method], f)
+	t.mu.Unlock()
+}
+
+// hookOf takes the hook of a call of method, nil for none.
+func (t *Telegram) hookOf(method string) func() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	hs := t.hooks[method]
+	if len(hs) == 0 {
+		return nil
+	}
+	t.hooks[method] = hs[1:]
+	return hs[0]
+}

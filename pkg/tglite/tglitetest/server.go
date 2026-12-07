@@ -439,6 +439,9 @@ func (sc *serverConn) call(ctx context.Context, msgID int64, b *bin.Buffer) erro
 	if d := t.delayOf(req.Name); d > 0 {
 		time.Sleep(d)
 	}
+	if f := t.hookOf(req.Name); f != nil {
+		f()
+	}
 	v, err := t.handle(key, sc.dc, req)
 	if err != nil {
 		var rpc *tgerr.Error

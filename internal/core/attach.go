@@ -90,6 +90,25 @@ type source struct {
 	name  string
 	mime  string
 	size  int64
+	// file is the photo or document the draft showed: the send goes out with it or not at all.
+	file fileID
+}
+
+// fileID names a photo or document on Telegram: its constructor, id and access hash.
+type fileID struct {
+	ctor     string
+	id, hash int64
+}
+
+func fileOf(raw *tl.Object) fileID {
+	id, _ := raw.Long("id")
+	hash, _ := raw.Long("access_hash")
+	return fileID{ctor: raw.Name, id: id, hash: hash}
+}
+
+func mediaChanged() error {
+	return &Error{Code: "changed", Words: "The message's media changed since the draft; nothing was sent. Prepare " +
+		"it again."}
 }
 
 // holdsBytes reports whether the attachment keeps a file's bytes in memory.
@@ -237,7 +256,7 @@ func (s *Service) resolveSource(ctx context.Context, p *person, l *live, a *atta
 		return protected()
 	}
 	a.src = source{ref: a.src.ref, chat: ch, msgID: m.ID, kind: md.Kind, name: md.FileName, mime: md.MIME,
-		size: md.Size}
+		size: md.Size, file: fileOf(md.Raw)}
 	return nil
 }
 
@@ -343,7 +362,8 @@ func partMissing(err error) bool {
 }
 
 // sendAgain sends the photo or file of a media_ref's message again, with a fresh file reference; once more if the
-// reference expired meanwhile.
+// reference expired meanwhile. The message is fetched again only for the fresh reference: its media must still be
+// the file the draft showed (a sender may edit a message's media), else nothing goes out.
 func (s *Service) sendAgain(ctx context.Context, p *person, l *live, d *draft, out tglite.Outgoing) (tglite.Sent, error) {
 	for try := 0; ; try++ {
 		m, _, err := s.mediaMessage(ctx, p, l, d.att.src.ref)
@@ -353,6 +373,9 @@ func (s *Service) sendAgain(ctx context.Context, p *person, l *live, d *draft, o
 		md := m.Media
 		if md.Protected {
 			return tglite.Sent{}, protected()
+		}
+		if fileOf(md.Raw) != d.att.src.file {
+			return tglite.Sent{}, mediaChanged()
 		}
 		if md.Raw.Is("photo") {
 			out.Media, err = tglite.InputMediaPhoto(md.Raw, md.Protected)
