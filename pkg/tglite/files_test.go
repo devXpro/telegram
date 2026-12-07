@@ -1216,3 +1216,37 @@ func TestE2EFiles(t *testing.T) {
 	require.NotContains(t, text, fileTestMarker)
 	require.NotContains(t, text, "synthetic-e2e-name")
 }
+
+// TestLocationsOfBuiltObjects takes objects as built by hand ([]*tl.Object vectors, []int32 and []int sizes), not
+// decoded: the helpers read both forms.
+func TestLocationsOfBuiltObjects(t *testing.T) {
+	photo := tl.Obj("photo", tl.F("id", int64(1)), tl.F("access_hash", int64(2)), tl.F("file_reference", []byte("r")),
+		tl.F("date", 1), tl.F("dc_id", int32(3)), tl.F("sizes", []*tl.Object{
+			nil,
+			fileTestProgressive("y", 1280, 960, 10, 20),
+			tl.Obj("photoSizeProgressive", tl.F("type", "x"), tl.F("w", int32(800)), tl.F("h", int32(600)),
+				tl.F("sizes", []int{5, 6})),
+		}))
+	loc, err := PhotoLocation(photo, "")
+	require.NoError(t, err)
+	require.Equal(t, int64(6), loc.Size)
+	loc, err = PhotoLocation(photo, "y")
+	require.NoError(t, err)
+	require.Equal(t, int64(20), loc.Size)
+	require.Equal(t, 3, loc.DC)
+
+	odd := tl.Obj("photo", tl.F("id", int64(1)), tl.F("access_hash", int64(2)), tl.F("file_reference", []byte("r")),
+		tl.F("date", 1), tl.F("dc_id", int32(3)), tl.F("sizes", []tl.Value{
+			"not an object",
+			tl.Obj("photoSizeProgressive", tl.F("type", "x"), tl.F("w", int32(800)), tl.F("h", int32(600)),
+				tl.F("sizes", []tl.Value{"not an int"})),
+			tl.Obj("photoSizeProgressive", tl.F("type", "y"), tl.F("w", int32(1280)), tl.F("h", int32(960)),
+				tl.F("sizes", "not a vector")),
+		}))
+	loc, err = PhotoLocation(odd, "x")
+	require.NoError(t, err)
+	require.Zero(t, loc.Size, "a size that is not an int is no size")
+	_, err = PhotoLocation(tl.Obj("photo", tl.F("id", int64(1)), tl.F("access_hash", int64(2)),
+		tl.F("file_reference", []byte("r")), tl.F("dc_id", int32(3)), tl.F("sizes", "not a vector")), "")
+	require.ErrorIs(t, err, ErrNoFile)
+}

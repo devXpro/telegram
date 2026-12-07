@@ -51,9 +51,9 @@ func InputMediaUploadedPhoto(file *tl.Object) (*tl.Object, error) {
 
 // InputMediaUploadedDocument is an uploaded file sent as a file (inputMediaUploadedDocument): file is the inputFile or
 // inputFileBig from Upload, name the file name people see (documentAttributeFilename), mime its MIME type
-// (type/subtype, no parameters; lowercased). It carries no other attribute, so it is a general file, and force_file
-// is set, as TDLib sets it for general files: Telegram shows the file as it is, never as a video, an animation or a
-// sticker.
+// (type/subtype, no parameters; lowercased). It carries no other attribute, and force_file is always set, as TDLib
+// sets it for a document sent with content type detection off (FileType::DocumentAsFile): Telegram keeps the file as
+// it is, and does not turn it into a video, an animation or a sticker.
 func InputMediaUploadedDocument(file *tl.Object, name, mime string) (*tl.Object, error) {
 	if !file.Is("inputFile") && !file.Is("inputFileBig") {
 		return nil, fmt.Errorf("tglite: a document is an inputFile or inputFileBig from Upload, not %s",
