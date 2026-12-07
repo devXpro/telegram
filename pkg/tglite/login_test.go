@@ -21,6 +21,7 @@ import (
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/crypto/srp"
+	"github.com/gotd/td/mt"
 	"github.com/gotd/td/rpc"
 	"github.com/gotd/td/tgerr"
 	"github.com/stretchr/testify/require"
@@ -1038,4 +1039,97 @@ func FuzzLoginAnswers(f *testing.F) {
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, seed uint64) { parseRandomAnswers(t, seed) })
+}
+
+// ---- over the real MTProto stack ----
+
+// loginVector is a Vector<User> as an answer of the loopback server.
+type loginVector struct{ users []tl.Value }
+
+func (v loginVector) Encode(b *bin.Buffer) error {
+	return tdlib.Schema().EncodeValue(b, "Vector<User>", v.users)
+}
+
+// TestE2ELogin runs the whole login through the copied mtproto, the transport and two loopback DCs: DC 2 sends the
+// number to DC 4. No secret of it reaches the Debug-level logs.
+func TestE2ELogin(t *testing.T) {
+	ctx := testCtx(t)
+	logs := &e2eLogs{}
+	srv := newSRPServer(t, 93)
+	home := newMTServer(t, 2)
+	other := newMTServer(t, 4)
+	rpcErr := func(code int, msg string) bin.Encoder { return &mt.RPCError{ErrorCode: code, ErrorMessage: msg} }
+	home.setHook(func(ctx context.Context, sc *srvConn, msgID int64, method string) bool {
+		switch method {
+		case "auth.sendCode":
+			_ = sc.result(ctx, msgID, rpcErr(303, "PHONE_MIGRATE_4"))
+		case "users.getUsers":
+			_ = sc.result(ctx, msgID, rpcErr(401, "AUTH_KEY_UNREGISTERED"))
+		default:
+			return false
+		}
+		return true
+	})
+	other.setHook(func(ctx context.Context, sc *srvConn, msgID int64, method string) bool {
+		var res bin.Encoder
+		switch method {
+		case "auth.sendCode":
+			res = tlAnswer{sentCode(tl.Obj("auth.sentCodeTypeSms", tl.F("length", 5)),
+				tl.F("next_type", tl.Obj("auth.codeTypeCall")), tl.F("timeout", 120))}
+		case "auth.signIn":
+			res = rpcErr(401, "SESSION_PASSWORD_NEEDED")
+		case "account.getPassword":
+			res = tlAnswer{srv.accountPassword()}
+		case "auth.checkPassword":
+			// The proof itself is checked in TestCheckPassword and TestLoginThroughClient.
+			res = tlAnswer{loginAuthorization()}
+		case "users.getUsers":
+			res = loginVector{[]tl.Value{loginUser()}}
+		case "auth.logOut":
+			res = tlAnswer{tl.Obj("auth.loggedOut")}
+		default:
+			return false
+		}
+		_ = sc.result(ctx, msgID, res)
+		return true
+	})
+	store := &MemoryStore{}
+	c := e2eClient(t, logs, store, Production, home, other)
+	stop := startClient(t, c)
+
+	_, err := c.Self(ctx)
+	require.ErrorIs(t, err, ErrSessionRevoked, "before a login: not logged in")
+	sent, err := c.SendCode(ctx, loginPhone)
+	require.NoError(t, err)
+	require.Equal(t, SentCode{Type: CodeSMS, Length: 5, Next: CodeCall, Timeout: 2 * time.Minute, Hash: loginHash}, sent)
+	_, err = c.SignIn(ctx, loginPhone, sent, loginCode)
+	require.ErrorIs(t, err, ErrPasswordNeeded)
+	me, err := c.CheckPassword(ctx, []byte(loginPassword))
+	require.NoError(t, err)
+	require.Equal(t, loginSelfWant, me)
+	me, err = c.Self(ctx)
+	require.NoError(t, err)
+	require.Equal(t, loginSelfWant, me)
+	s, err := store.Load(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 4, s.HomeDC)
+	require.Equal(t, loginUserID, s.UserID)
+	require.NoError(t, c.LogOut(ctx))
+	require.NoError(t, stop())
+
+	var methods []string
+	for _, srvr := range []*mtServer{home, other} {
+		for _, call := range srvr.received() {
+			if call.method != "help.getConfig" {
+				methods = append(methods, fmt.Sprintf("%d:%s", srvr.dc, call.method))
+			}
+		}
+	}
+	require.Equal(t, []string{"2:users.getUsers", "2:auth.sendCode", "4:auth.sendCode", "4:auth.signIn",
+		"4:account.getPassword", "4:auth.checkPassword", "4:users.getUsers", "4:auth.logOut"}, methods)
+	s, err = store.Load(ctx)
+	require.NoError(t, err)
+	require.Zero(t, s.UserID)
+	requireNoSecrets(t, logs, s)
+	requireNoLoginSecrets(t, []string{logs.String()})
 }
