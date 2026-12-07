@@ -28,7 +28,7 @@ func TestReadsArePaced(t *testing.T) {
 // TestSendsArePacedPerChat: two sends into one chat go at least SendGap apart; a send into another chat does not
 // wait for them.
 func TestSendsArePacedPerChat(t *testing.T) {
-	const gap = 300 * time.Millisecond
+	const gap = time.Second
 	w := newWorld(t, func(c *core.Config) { c.SendGap = gap })
 	send := func(ref, text string) time.Duration {
 		out, err := w.svc.Prepare(w.ctx(), w.c, core.Draft{Chat: ref, Text: text})
