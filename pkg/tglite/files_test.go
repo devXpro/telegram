@@ -1162,3 +1162,57 @@ func FuzzFileLocations(f *testing.F) {
 		}
 	})
 }
+
+// TestE2EFiles runs a download and an upload through the whole client (the mtproto copy, the transport, the
+// wrappers) against the loopback MTProto server of the core's tests: a full 512 KiB chunk comes in, and 512 KiB
+// parts go out, through the real codecs.
+func TestE2EFiles(t *testing.T) {
+	ctx := testCtx(t)
+	logs := &e2eLogs{}
+	srv := newMTServer(t, 2)
+	chunkData := fileTestData(fileChunk, 11)
+	var (
+		mu    sync.Mutex
+		calls []string
+	)
+	srv.setHook(func(ctx context.Context, sc *srvConn, msgID int64, method string) bool {
+		if strings.HasPrefix(method, "upload.") {
+			mu.Lock()
+			calls = append(calls, method)
+			mu.Unlock()
+		}
+		switch method {
+		case "upload.getFile":
+			_ = sc.result(ctx, msgID, tlAnswer{tl.Obj("upload.file", tl.F("type", tl.Obj("storage.fileUnknown")),
+				tl.F("mtime", 0), tl.F("bytes", chunkData))})
+			return true
+		case "upload.saveFilePart":
+			_ = sc.result(ctx, msgID, rawAnswer{0xb5, 0x75, 0x72, 0x99}) // boolTrue
+			return true
+		}
+		return false
+	})
+	c := e2eClient(t, logs, sharedStore(srv), Production, srv)
+	startClient(t, c)
+
+	var buf bytes.Buffer
+	info, err := c.Download(ctx, FileLocation{Input: fileTestDocInput(7, "ref"), DC: 2, Size: fileChunk}, &buf,
+		fileChunk, nil)
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(chunkData, buf.Bytes()))
+	require.Equal(t, sha256.Sum256(chunkData), info.SHA256)
+
+	up := fileTestData(1<<20+1, 12)
+	file, info, err := c.Upload(ctx, bytes.NewReader(up), int64(len(up)), "synthetic-e2e-name.bin")
+	require.NoError(t, err)
+	require.True(t, file.Is("inputFile"))
+	require.Equal(t, sha256.Sum256(up), info.SHA256)
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []string{"upload.getFile", "upload.saveFilePart", "upload.saveFilePart", "upload.saveFilePart"},
+		calls)
+	text := logs.String()
+	require.NotContains(t, text, fileTestMarker)
+	require.NotContains(t, text, "synthetic-e2e-name")
+}
