@@ -59,12 +59,16 @@ type fakeTG struct {
 	chats   map[int64]*fChat
 	srps    map[int64]*fSRP
 	randoms map[int64]map[int64]bool
+	noFwd   map[[2]int64]bool // private chats' protection: [who turned it on, the other user]
 	next    int64
 	pts     int
 
 	calls   []fCall
 	gets    []fGet
 	unknown []string
+
+	// refusePrivate: Telegram refuses content protection in private chats.
+	refusePrivate bool
 }
 
 type fUser struct {
@@ -166,7 +170,7 @@ func newFakeTG(t *testing.T, apiID int, apiHash string, testMode bool) *fakeTG {
 		users: map[int64]*fUser{}, byPhone: map[string]*fUser{}, keys: map[[8]byte]int64{},
 		pending: map[[8]byte]int64{}, codes: map[string]string{}, uploads: map[fFileKey]*fUpload{},
 		photos: map[int64]*fPhoto{}, docs: map[int64]*fDoc{}, boxes: map[int64]*fBox{}, chats: map[int64]*fChat{},
-		srps: map[int64]*fSRP{}, randoms: map[int64]map[int64]bool{}, next: 1000,
+		srps: map[int64]*fSRP{}, randoms: map[int64]map[int64]bool{}, noFwd: map[[2]int64]bool{}, next: 1000,
 	}
 	listeners := map[int]net.Listener{}
 	for _, dc := range []int{1, 2} {
@@ -287,6 +291,8 @@ func (f *fakeTG) serve(dc int, key [8]byte, call *tl.Object) (any, error) {
 	case "auth.logOut":
 		delete(f.keys, key)
 		return tl.Obj("auth.loggedOut"), nil
+	case "users.getFullUser":
+		return f.getFullUser(uid, call)
 	case "users.getUsers":
 		return f.getUsers(uid, call), nil
 	case "contacts.importContacts":
@@ -1054,8 +1060,11 @@ func (f *fakeTG) createChat(uid int64, call *tl.Object) (any, error) {
 func (f *fakeTG) toggleNoForwards(uid int64, call *tl.Object) (any, error) {
 	in, _ := call.Obj("peer")
 	peer, err := f.peerOf(uid, in)
-	if err != nil || peer.kind != tglite.PeerChat {
+	if err != nil {
 		return nil, errPeerInvalid
+	}
+	if peer.kind == tglite.PeerUser {
+		return f.togglePrivate(uid, peer.id, call)
 	}
 	c := f.chats[peer.id]
 	if c.creator != uid {
@@ -1064,6 +1073,57 @@ func (f *fakeTG) toggleNoForwards(uid int64, call *tl.Object) (any, error) {
 	c.noforwards, _ = call.Bool("enabled")
 	return tl.Obj("updates", tl.F("updates", []tl.Value{}), tl.F("users", []tl.Value{}),
 		tl.F("chats", []tl.Value{f.chatObj(c, uid)}), tl.F("date", now()), tl.F("seq", 0)), nil
+}
+
+// togglePrivate switches uid's side of the protection of the private chat with other. Turning it on without a
+// request_msg_id asks the other side too (messageActionNoForwardsRequest); with one it accepts that request.
+func (f *fakeTG) togglePrivate(uid, other int64, call *tl.Object) (any, error) {
+	if uid == other || f.refusePrivate {
+		return nil, errPeerInvalid
+	}
+	on, _ := call.Bool("enabled")
+	req, accept := call.Int("request_msg_id")
+	if accept && !slices.ContainsFunc(f.box(uid).msgs, func(m *fMsg) bool {
+		return m.id == int(req) && m.from == other && m.action.Is("messageActionNoForwardsRequest")
+	}) {
+		return nil, rpcErr(400, "MESSAGE_ID_INVALID")
+	}
+	f.noFwd[[2]int64{uid, other}] = on
+	action := tl.Obj("messageActionNoForwardsToggle", tl.F("prev_value", !on), tl.F("new_value", on))
+	if on && !accept {
+		action = tl.Obj("messageActionNoForwardsRequest", tl.F("prev_value", false), tl.F("new_value", true))
+	}
+	m := f.deliver(uid, fPeer{tglite.PeerUser, other}, "", nil, action, 0, 0)
+	users, chats := f.entities(uid, []*fMsg{m})
+	return tl.Obj("updates", tl.F("updates", []tl.Value{tl.Obj("updateNewMessage", tl.F("message", f.msgObj(m)),
+		tl.F("pts", f.pts), tl.F("pts_count", 1))}), tl.F("users", users), tl.F("chats", chats), tl.F("date", m.date),
+		tl.F("seq", 0)), nil
+}
+
+// getFullUser answers users.getFullUser with the private chat's protection, as uid sees it.
+func (f *fakeTG) getFullUser(uid int64, call *tl.Object) (any, error) {
+	in, _ := call.Obj("id")
+	id := uid
+	switch {
+	case in.Is("inputUser"):
+		id, _ = in.Long("user_id")
+		hash, _ := in.Long("access_hash")
+		if u := f.users[id]; u == nil || u.hash != hash {
+			return nil, rpcErr(400, "USER_ID_INVALID")
+		}
+	case !in.Is("inputUserSelf"):
+		return nil, rpcErr(400, "USER_ID_INVALID")
+	}
+	full := []tl.Field{tl.F("id", id), tl.F("settings", tl.Obj("peerSettings")),
+		tl.F("notify_settings", tl.Obj("peerNotifySettings")), tl.F("common_chats_count", 0)}
+	if id != uid && f.noFwd[[2]int64{uid, id}] {
+		full = append(full, tl.F("noforwards_my_enabled", true))
+	}
+	if id != uid && f.noFwd[[2]int64{id, uid}] {
+		full = append(full, tl.F("noforwards_peer_enabled", true))
+	}
+	return tl.Obj("users.userFull", tl.F("full_user", tl.Obj("userFull", full...)), tl.F("chats", []tl.Value{}),
+		tl.F("users", []tl.Value{f.userObj(f.users[id], uid)})), nil
 }
 
 func (f *fakeTG) deleteChat(uid int64, call *tl.Object) (any, error) {

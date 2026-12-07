@@ -87,12 +87,12 @@ func TestLoopback(t *testing.T) {
 	t.Run("first", func(t *testing.T) { first = runLoop(t, f, loopConfig(t, dir), log, report) })
 	for _, r := range first {
 		want := Pass
-		if r.ID == "7.4" {
+		if r.ID == "7.5" {
 			want = Skip // the scratch directory is kept
 		}
 		require.Equal(t, want, r.Result, "%s %s: %s", r.ID, r.Name, r.Note)
 	}
-	require.Len(t, first, 39)
+	require.Len(t, first, 43)
 
 	a, b := f.userByPhone(loopPhoneA), f.userByPhone(loopPhoneB)
 	require.NotNil(t, a)
@@ -125,7 +125,8 @@ func TestLoopback(t *testing.T) {
 
 	text := out.String()
 	for _, want := range []string{"signed up", "logged in by SRP", "home DC 1", "SHA-256 equal",
-		"preview on: webpage article", "AlreadySent", "InputMediaPhoto and Send both refused", "L0 done: 38 PASS"} {
+		"preview on: webpage article", "AlreadySent", "InputMediaPhoto and Send both refused", "accepted request message", "users.getFullUser says protected",
+		"re-send: Send refused locally", "the chat is open again", "L0 done: 42 PASS"} {
 		require.Contains(t, text, want)
 	}
 	keys := sessionKeys(t, dir)
@@ -226,7 +227,28 @@ func TestLoopbackBrokenImageURL(t *testing.T) {
 		case "4.6":
 			require.Contains(t, r.Note, "photo-up x")
 			require.NotContains(t, r.Note, "photo-url")
-		case "7.4":
+		case "7.5":
+			want = Skip
+		}
+		require.Equal(t, want, r.Result, "%s %s: %s", r.ID, r.Name, r.Note)
+	}
+}
+
+// TestLoopbackPrivateProtectionRefused: Telegram refuses content protection in a private chat. Its steps skip, with
+// the reason, and so does their cleanup; everything else passes.
+func TestLoopbackPrivateProtectionRefused(t *testing.T) {
+	f := newFakeTG(t, 4321, loopHash, true)
+	f.mu.Lock()
+	f.refusePrivate = true
+	f.mu.Unlock()
+	res := runLoop(t, f, loopConfig(t, filepath.Join(t.TempDir(), "l0")), nil, &lockedBuffer{})
+	for _, r := range res {
+		want := Pass
+		switch r.ID {
+		case "6.4":
+			want = Skip
+			require.Contains(t, r.Note, "Telegram refused noforwards in a private chat")
+		case "6.5", "6.6", "7.2", "7.5":
 			want = Skip
 		}
 		require.Equal(t, want, r.Result, "%s %s: %s", r.ID, r.Name, r.Note)

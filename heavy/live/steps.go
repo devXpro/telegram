@@ -54,10 +54,14 @@ func (h *Harness) steps() []step {
 		{id: "6.1", name: "B: a group with A, protected (noforwards)", run: h.makeProtectedGroup},
 		{id: "6.2", name: "B: a photo into the protected group", run: h.postProtected},
 		{id: "6.3", name: "A: re-send from it refused locally (ErrProtectedContent)", run: h.refuseProtected},
+		{id: "6.4", name: "A: restrict saving content in the private chat with B (toggle)", run: h.protectPrivate},
+		{id: "6.5", name: "B: accept A's request (toggle with request_msg_id)", run: h.acceptPrivate},
+		{id: "6.6", name: "B: the private chat is protected; download and re-send of A's photo refused locally", run: h.refusePrivate},
 		{id: "7.1", name: "cleanup: B deletes the group", always: true, run: h.deleteGroup},
-		{id: "7.2", name: "cleanup: A's cloud password removed (if the run set it)", always: true, run: h.removePassword},
-		{id: "7.3", name: "cleanup: log A and B out", always: true, run: h.logOutAll},
-		{id: "7.4", name: "cleanup: scratch directory (TGLITE_LIVE_CLEAN=1)", always: true, run: h.clean},
+		{id: "7.2", name: "cleanup: the private chat's protection off", always: true, run: h.unprotectPrivate},
+		{id: "7.3", name: "cleanup: A's cloud password removed (if the run set it)", always: true, run: h.removePassword},
+		{id: "7.4", name: "cleanup: log A and B out", always: true, run: h.logOutAll},
+		{id: "7.5", name: "cleanup: scratch directory (TGLITE_LIVE_CLEAN=1)", always: true, run: h.clean},
 	}
 }
 

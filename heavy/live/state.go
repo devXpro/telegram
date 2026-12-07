@@ -55,6 +55,9 @@ type state struct {
 	fileDCs []string
 	// group is B's protected group; zero when there is none.
 	group tglite.Peer
+	// privateProtected: A turned content protection on in the private chat with B (6.4); privateAccepted: B
+	// accepted A's request (6.5). The cleanup turns them off.
+	privateProtected, privateAccepted bool
 	// passwordSet: the run set A's cloud password (2.1), so the cleanup removes it.
 	passwordSet bool
 	// unsafe: a server did not say it is a test DC; nothing more is sent anywhere.

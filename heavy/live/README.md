@@ -89,10 +89,14 @@ pass with something to look at; SKIP says why.
 | 6.1 | B: a basic group with A, `messages.toggleNoForwards` on (refused by Telegram = SKIP of 6.x) |
 | 6.2 | B: re-sends the photo into the group |
 | 6.3 | A: reads the group; the photo is `Protected`; `InputMediaPhoto` and `Send` (with a forged unprotected input) both refuse with `ErrProtectedContent`, before any request |
+| 6.4 | A: `messages.toggleNoForwards` on in the private chat with B (refused by Telegram = SKIP of 6.4–6.6 and 7.2) |
+| 6.5 | B: accepts A's request (`messageActionNoForwardsRequest`, toggle with `request_msg_id`); no request in the chat = SKIP with the service messages seen |
+| 6.6 | B (a fresh `Messenger`): `users.getFullUser` says the chat is protected (`ChatProtected`), `MediaProtected` refuses A's photo (the module's check before a download), and `Send` of it with a forged unprotected input refuses with `ErrProtectedContent` before any request; the note says whether the photo message itself carries `noforwards` (SR-tglite H1's open question) |
 | 7.1 | cleanup: B deletes the group |
-| 7.2 | cleanup: A's cloud password removed, if the run set it (`passwordKdfAlgoUnknown`, gotd's SRP proof) |
-| 7.3 | cleanup: A and B log out |
-| 7.4 | cleanup: the scratch directory removed with `TGLITE_LIVE_CLEAN=1` |
+| 7.2 | cleanup: A (and B, if it accepted) turn the private chat's protection off; still protected after it = WARN |
+| 7.3 | cleanup: A's cloud password removed, if the run set it (`passwordKdfAlgoUnknown`, gotd's SRP proof) |
+| 7.4 | cleanup: A and B log out |
+| 7.5 | cleanup: the scratch directory removed with `TGLITE_LIVE_CLEAN=1` |
 
 ## The proof offline
 
@@ -108,15 +112,18 @@ pass with something to look at; SKIP says why.
   servers on loopback (DC 1 and DC 2, numbered 10001/10002 in the key exchange as test DCs are) in front of an
   in-memory state that answers in TDLib's schema every method above: login with `PHONE_MIGRATE`, sign-up, the cloud
   password with server-side SRP, contacts, private chats and a basic group with per-user message ids, random ids, small
-  and big uploads, downloads with offsets checked, search, mark read, noforwards. Every step passes; the rerun logs in
-  again on the kept sessions and removes the directory; the fake saw no unknown method, one read of the 512 KiB file
+  and big uploads, downloads with offsets checked, search, mark read, noforwards of a group and of a private chat
+  (request and acceptance, `users.getFullUser`). Every step passes; the rerun logs in again on the kept sessions and
+  removes the directory; the fake saw no unknown method, one read of the 512 KiB file
   (offset 0, nothing past its end), no request for the forged protected re-send; and neither the report nor the
   Debug-level logs hold the api hash, the password, the code, the phones or the auth keys;
 - `TestLoopbackRefusesProduction`: a server that does not say `test_mode` stops the run at 1.1 with nothing sent;
-- `TestLoopbackBrokenImageURL`: a refused image URL warns and the run goes on with the uploaded photo.
+- `TestLoopbackBrokenImageURL`: a refused image URL warns and the run goes on with the uploaded photo;
+- `TestLoopbackPrivateProtectionRefused`: a server that refuses protection in a private chat skips 6.4–6.6 and 7.2.
 
 What the loopback proof cannot cover (only L0 can): that Telegram's test DCs take the built-in test seeds and gotd's
 vendored RSA keys; how test accounts are provisioned now and their login code; Telegram's own SRP parameters;
 fetching the image URL and making link previews; the search index; real file DCs and media-only addresses (S5's open
-question); `RANDOM_ID_DUPLICATE` as Telegram sends it; whether test DCs allow `noforwards` on a basic group; whether
-updates still arrive despite `invokeWithoutUpdates`; flood limits.
+question); `RANDOM_ID_DUPLICATE` as Telegram sends it; whether test DCs allow `noforwards` on a basic group and in a
+private chat (and whether that chat's messages then carry `noforwards` themselves); whether updates still arrive
+despite `invokeWithoutUpdates`; flood limits.
