@@ -113,8 +113,11 @@ func (h *Harness) refusePrivate(ctx context.Context) (string, error) {
 	if !on {
 		return strings.Join(notes, "; "), errors.New("users.getFullUser says neither noforwards flag after the toggle")
 	}
-	if on, err = msgr.MediaProtected(ctx, m.Media); err != nil || !on {
-		return "", fmt.Errorf("MediaProtected: want true, got %t (%v)", on, err)
+	switch on, err = msgr.MediaProtected(ctx, m.Media); {
+	case err != nil:
+		return "", fmt.Errorf("MediaProtected: %w", err)
+	case !on:
+		return "", errors.New("MediaProtected: the photo is not protected")
 	}
 	notes = append(notes, "users.getFullUser says protected", "download: MediaProtected refuses it")
 	forged, err := tglite.InputMediaPhoto(m.Media.Raw, false) // as if the caller forgot to check

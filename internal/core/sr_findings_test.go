@@ -58,7 +58,7 @@ func TestSRInvisibleTextInADraft(t *testing.T) {
 	w := newWorld(t)
 	hidden := ""
 	for _, r := range "secret 1234" {
-		hidden += string(rune(0xE0000 + r))
+		hidden += string(0xE0000 + r)
 	}
 	out, err := w.svc.Prepare(w.ctx(), w.c, core.Draft{Chat: w.bobRef, Text: "ok, thanks" + hidden})
 	if err != nil {

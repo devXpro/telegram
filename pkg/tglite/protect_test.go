@@ -26,10 +26,11 @@ func userFull(t *testing.T, id int64, my, peer bool) *tl.Object {
 		tl.F("users", tUsers())))
 }
 
-func getFullUser(t *testing.T, id, hash int64, my, peer bool) msgrStep {
+// getFullUser is the step of users.getFullUser of Alice.
+func getFullUser(t *testing.T, my, peer bool) msgrStep {
 	return msgrStep{method: "users.getFullUser",
-		check: expect(map[string]tl.Value{"id": tl.Obj("inputUser", tl.F("user_id", id), tl.F("access_hash", hash))}),
-		reply: userFull(t, id, my, peer)}
+		check: expect(map[string]tl.Value{"id": tl.Obj("inputUser", tl.F("user_id", tAlice), tl.F("access_hash", int64(12)))}),
+		reply: userFull(t, tAlice, my, peer)}
 }
 
 // TestChatProtected (SR-tglite H1): a private chat is protected when either side restricted saving content in it
@@ -42,7 +43,7 @@ func TestChatProtected(t *testing.T) {
 		"the other side's": {peer: true, want: true},
 		"both":             {my: true, peer: true, want: true},
 	} {
-		f := newMsgrFake(t, getFullUser(t, tAlice, 12, c.my, c.peer))
+		f := newMsgrFake(t, getFullUser(t, c.my, c.peer))
 		m := NewMessenger(f, nil, nil)
 		got, err := m.ChatProtected(ctx, Peer{Kind: PeerUser, ID: tAlice, AccessHash: 12})
 		require.NoError(t, err, name)
@@ -56,7 +57,7 @@ func TestChatProtected(t *testing.T) {
 func TestChatProtectedCache(t *testing.T) {
 	ctx := context.Background()
 	alice := Peer{Kind: PeerUser, ID: tAlice, AccessHash: 12}
-	f := newMsgrFake(t, getFullUser(t, tAlice, 12, false, false), getFullUser(t, tAlice, 12, false, true))
+	f := newMsgrFake(t, getFullUser(t, false, false), getFullUser(t, false, true))
 	m := NewMessenger(f, nil, nil)
 	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 	m.SetClock(func() time.Time { return now })
@@ -99,7 +100,7 @@ func TestChatProtectedErrors(t *testing.T) {
 
 	f := newMsgrFake(t, msgrStep{method: "users.getFullUser", err: tgerr.New(400, "USER_ID_INVALID")},
 		msgrStep{method: "users.getFullUser", reply: msgrDecoded(t, z("users.users", tl.F("users", tUsers())))},
-		getFullUser(t, tAlice, 12, true, false))
+		getFullUser(t, true, false))
 	m := NewMessenger(f, nil, nil)
 	_, err = m.ChatProtected(ctx, alice)
 	require.ErrorIs(t, err, ErrPeerInvalid)
@@ -145,8 +146,8 @@ func TestSendRefusesAProtectedPrivateChat(t *testing.T) {
 	media, err := InputMediaPhoto(src.Raw, src.Protected)
 	require.NoError(t, err)
 
-	f := newMsgrFake(t, getFullUser(t, tAlice, 12, false, true),
-		getFullUser(t, tAlice, 12, false, false),
+	f := newMsgrFake(t, getFullUser(t, false, true),
+		getFullUser(t, false, false),
 		msgrStep{method: "messages.sendMedia", reply: msgrDecoded(t, z("updateShortSentMessage", tl.F("id", 61),
 			tl.F("date", 1765000061)))})
 	m := NewMessenger(f, nil, nil)
