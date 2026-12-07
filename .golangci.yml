@@ -15,6 +15,10 @@ linters:
   exclusions:
     presets:
       - std-error-handling
+    paths:
+      # gotd's mtproto package, copied minus PFS: third-party code kept equal to upstream and reviewed by its diff
+      # (pkg/tglite/internal/mtproto/UPSTREAM.md). The formatters still check it.
+      - pkg/tglite/internal/mtproto/
 formatters:
   enable:
     - gofmt
