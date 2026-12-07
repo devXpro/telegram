@@ -349,7 +349,7 @@ func (tc *testClient) start(t *testing.T) (stop func() error) {
 	case <-started:
 	case err := <-done:
 		t.Fatalf("Run returned early: %v", err)
-	case <-time.After(5 * time.Second):
+	case <-time.After(waitBudget):
 		t.Fatal("Run did not start")
 	}
 	var (
@@ -361,7 +361,7 @@ func (tc *testClient) start(t *testing.T) (stop func() error) {
 			cancel()
 			select {
 			case err = <-done:
-			case <-time.After(10 * time.Second):
+			case <-time.After(waitBudget):
 				err = fmt.Errorf("run did not stop")
 			}
 		})
