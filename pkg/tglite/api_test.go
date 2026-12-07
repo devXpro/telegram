@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -243,6 +244,22 @@ func TestDCOptionsOf(t *testing.T) {
 
 	_, _, err = dcOptionsOf(wire(t, cfg), Test)
 	require.ErrorContains(t, err, "other environment")
+	// Two-sided: a test client refuses a config without test_mode at all (the field dropped after decoding), and a
+	// production client refuses one that says it.
+	bare := wire(t, cfg)
+	bare.Fields = slices.DeleteFunc(bare.Fields, func(f tl.Field) bool { return f.Name == "test_mode" })
+	_, ok := bare.Bool("test_mode")
+	require.False(t, ok)
+	_, _, err = dcOptionsOf(bare, Test)
+	require.ErrorContains(t, err, "other environment")
+	_, _, err = dcOptionsOf(bare, Production)
+	require.NoError(t, err)
+	testCfg := zeroObject("config", tl.F("test_mode", true), tl.F("dc_options", []*tl.Object{
+		opt(tl.F("id", 1), tl.F("ip_address", "192.0.2.1"), tl.F("port", 443))}))
+	_, _, err = dcOptionsOf(wire(t, testCfg), Production)
+	require.ErrorContains(t, err, "other environment")
+	_, _, err = dcOptionsOf(wire(t, testCfg), Test)
+	require.NoError(t, err)
 	_, _, err = dcOptionsOf(wire(t, zeroObject("config")), Production)
 	require.ErrorContains(t, err, "no DC address")
 	_, _, err = dcOptionsOf(wire(t, zeroObject("auth.loggedOut")), Production)

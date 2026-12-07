@@ -51,7 +51,9 @@ func dcOptionsOf(cfg *tl.Object, env Env) ([]DCOption, time.Time, error) {
 	if !cfg.Is("config") {
 		return nil, time.Time{}, errors.New("tglite: help.getConfig returned no config")
 	}
-	if test, ok := cfg.Bool("test_mode"); ok && test != (env == Test) {
+	// Both ways: a production client refuses a test config, and a test client refuses any config that does not say
+	// test_mode (a missing field counts as production).
+	if test, _ := cfg.Bool("test_mode"); test != (env == Test) {
 		return nil, time.Time{}, fmt.Errorf("tglite: the config is for the other environment (test mode %t)", test)
 	}
 	list, _ := cfg.List("dc_options")
