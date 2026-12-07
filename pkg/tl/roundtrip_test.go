@@ -104,3 +104,34 @@ func TestRoundTripEveryFunction(t *testing.T) {
 	}
 	require.Equal(t, 881*valuesPer, total)
 }
+
+// TestRoundTripGenericCalls gives the 11 calls with a !X param many more values: their argument is any other call,
+// and it must never be one of TDLib's …Prefix helpers, which encode as the head of a generic call (the generator used
+// to pick them, in 14 of 3,000 values; the fixed seeds above had missed it).
+func TestRoundTripGenericCalls(t *testing.T) {
+	s := tdlib.Schema()
+	g := tltest.New(s, 0, tltest.Options{})
+	generic := 0
+	for _, fn := range s.Functions() {
+		hasCall := false
+		for _, p := range fn.Params {
+			hasCall = hasCall || p.Type.Kind() == tl.KindCall
+		}
+		if !hasCall {
+			continue
+		}
+		generic++
+		for i := range 500 {
+			g.Seed(uint64(i))
+			o, err := g.Object(fn)
+			require.NoError(t, err, fn.Name)
+			var b bin.Buffer
+			require.NoError(t, s.Encode(&b, o), fn.Name)
+			got, err := s.DecodeRequest(&b, tl.Limits{})
+			require.NoError(t, err, "%s, seed %d", fn.Name, i)
+			require.Zero(t, b.Len(), fn.Name)
+			require.True(t, tltest.Equal(o, got), "%s: %s", fn.Name, tltest.Diff(o, got))
+		}
+	}
+	require.Equal(t, 11, generic)
+}

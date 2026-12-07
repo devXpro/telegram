@@ -61,7 +61,11 @@ func New(s *tl.Schema, seed uint64, opt Options) *Generator {
 		if opt.Allow == nil || opt.Allow(c) {
 			g.allowed[c] = true
 			if c.Function {
-				g.funcs = append(g.funcs, c)
+				// A function whose id resolves to a later one (TDLib's …Prefix helpers) encodes as the head of that
+				// one, not as a call of its own: never the argument of a !X param.
+				if s.FunctionByID(c.ID) == c {
+					g.funcs = append(g.funcs, c)
+				}
 			} else {
 				g.ctors = append(g.ctors, c)
 			}

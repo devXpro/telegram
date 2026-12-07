@@ -186,6 +186,8 @@ func (s *Schema) Function(name string) *Combinator { return s.fnByName[name] }
 
 // FunctionByID returns the function with the given id, nil if there is none. TDLib declares a few "…Prefix" helper
 // functions with the ids of the generic invokeWith… calls; an id declared twice resolves to the later declaration.
+// Encoding such a helper by name writes what TDLib uses it for, the head of the generic call without its query, so it
+// is not a call of its own and does not decode as one.
 func (s *Schema) FunctionByID(id uint32) *Combinator { return s.fnByID[id] }
 
 // Type resolves a type expression: a boxed type ("messages.Messages", "Bool", "Object"), a vector ("Vector<long>",
