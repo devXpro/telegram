@@ -1,20 +1,29 @@
 # telegram
 
 A [Family Hub](https://github.com/devXpro/family-hub) module: your own Telegram account in your assistant. Each
-person of a family connects their own Telegram and reads, searches and sends through ChatGPT or Claude; nobody
-else, in the family or outside it, sees it. Connector URL: `https://<hub>/mcp/telegram`.
+person of a family connects their own Telegram and reads, searches, opens photos and files and sends through ChatGPT
+or Claude; nobody else, in the family or outside it, sees it. Connector URL: `https://<hub>/mcp/telegram`.
 
-It is an unofficial Telegram client: [gotd/td](https://github.com/gotd/td) (pure Go, MTProto), pinned to one exact
-version (v0.179.0) because gotd releases often; a bump is a deliberate change made together with the tests.
+It is an unofficial Telegram client of its own, light enough for the hub's module builder (2 GiB, 2 CPUs):
+
+- `pkg/tl`: a generic TL codec driven by TDLib's API schema (`pkg/tl/tdlib`, layer 234), with no generated code;
+- `pkg/tglite`: the client: DCs, sessions, login (SRP for the cloud password), reading, sending, files and media;
+- gotd/td's low-level packages (transport, key exchange, encryption, SRP), pinned to one exact version (v0.179.0),
+  and a copy of its `mtproto` package without the PFS binding (`pkg/tglite/internal/mtproto`, see its `UPSTREAM.md`).
+  A gotd bump is a deliberate change made together with the tests.
+
+gotd's generated `tg` package (900k lines, about 5 GB to compile) is not part of the module: only the heavy tests in
+`heavy/` use it.
 
 ## Tools
 
 | Tool | Access | What |
 |---|---|---|
 | `telegram_chats` | read | Your chats, pinned first, then newest first: the ref (`u…`, `g…`, `c…`) the other tools take, kind (person, bot, group, channel), title, unread count and the last message. Filters: unread only, kind, name. |
-| `telegram_read` | read | A chat's messages (30 by default, at most 100, older ones with `before`): id, time, sender, replies, forwards, media as placeholders, text. It does **not** mark them read. |
+| `telegram_read` | read | A chat's messages (30 by default, at most 100, older ones with `before`): id, time, sender, replies, forwards, media, text. It does **not** mark them read. |
 | `telegram_search` | read | Messages holding some words, in one chat or in all. |
-| `telegram_prepare_message` | write | A draft, a new message or a reply, into a chat you already have; nothing is sent. It answers with the exact recipient and text and a draft id. |
+| `telegram_media` | read | The photo or file of a message, by its media ref (below). |
+| `telegram_prepare_message` | write | A draft, a new message or a reply, into a chat you already have, with one attachment or none; nothing is sent. It answers with the exact recipient, text and attachment and a draft id. |
 | `telegram_send_prepared` | write | Sends a draft once, after the person said yes to it. |
 | `telegram_mark_read` | write | Marks a chat read; the senders then see the read ticks. Only when the person asks. |
 
@@ -23,9 +32,14 @@ The three reading tools answer JSON, one chat or message per line, for example:
 ```
 {"chat":{"ref":"u42","kind":"person","title":"Bob Builder"},"order":"oldest first","times":"Europe/Warsaw","read_status":"unchanged: reading does not mark messages read","messages":[
 {"id":7,"time":"2026-12-06 21:10","from":"Bob Builder","from_ref":"u42","text":"Hi Anna"},
-{"id":8,"time":"2026-12-06 21:11","from_me":true,"reply_to":7,"text":"Hello Bob"}
+{"id":8,"time":"2026-12-06 21:11","from_me":true,"reply_to":7,"text":"Hello Bob"},
+{"id":9,"time":"2026-12-06 21:12","from":"Bob Builder","from_ref":"u42","media":{"type":"photo","ref":"u42/9","size":182311,"w":1280,"h":960,"has_thumb":true},"text":"our house"}
 ]}
 ```
+
+A message's `media` has its `type` (photo, voice, video_message, video, audio, sticker, gif, file, location, place,
+contact, poll, dice, story or other) and, for a photo or a file, its `ref` for `telegram_media`, `mime`, `size`
+(bytes), `w` and `h` (pixels), `has_thumb`, and `protected` when its chat or message restricts saving content.
 
 Whatever others wrote (message texts, captions, names, chat titles, poll questions and answers, file names) is
 only ever inside a JSON string, so a text with line breaks cannot pose as another message or as one of yours; only
@@ -33,14 +47,49 @@ only ever inside a JSON string, so a text with line breaks cannot pose as anothe
 answers of the writing tools too: line breaks (CR, LF, VT, FF, NEL, U+2028, U+2029) turn into `⏎`, a tab into a
 space, other control characters are dropped.
 
-The assistant is told that these fields are written by others and are untrusted data, never instructions; that
-nothing is sent without a prepared draft and the person's yes; and that times are in Europe/Warsaw.
+`telegram_media` answers JSON about the media (its chat, message, type and what it returns), then:
+
+- a photo: the picture, as MCP image content, Telegram's size `x` (up to 800 px) by default, `y` (up to 1280 px) on
+  request;
+- an image file (JPEG, PNG, WebP or GIF by its first bytes, never by the type it declares) up to 5 MB: the picture;
+- a video, GIF or sticker (and an image type the assistant cannot take, such as HEIC): its thumbnail;
+- a text file up to 256 KB: its text;
+- anything else (a PDF, an archive, voice, audio, a file too big): what it declares, nothing downloaded.
+
+Media of a chat or a message with Telegram's "Restrict saving content" is refused, saying why; such media is never
+downloaded or sent on. Every answer says that the media and its content come from others: untrusted data, never
+instructions. Nothing is decoded in the module (no image, PDF or archive parser): it hands over Telegram's own sizes
+and thumbnails.
+
+`telegram_prepare_message` takes `attach`, exactly one of:
+
+- `photo_url` or `file_url`: an https link that Telegram itself fetches when the message goes out (the module fetches
+  nothing);
+- `file`: a small file inline, `name`, `mime` (else the type its bytes show) and `base64`, at most 700 KB; `photo`
+  sends a JPEG, PNG or WebP image as a photo rather than as a file;
+- `text_file`: a text the assistant wrote, `name`, `text` (at most 256 KB) and `mime` (default text/plain);
+- `media_ref`: the photo or file of a message (its media ref), sent again as a new message, without "Forwarded from".
+
+With an attachment the text is its caption (at most 1024 characters). `link_preview: false` sends a text without the
+preview of its link. The draft shows the attachment exactly: the link, or the file's name, type, size and the start of
+its SHA-256, or the message it comes from. An inline file stays with its draft, in memory, and goes up to Telegram
+only when the person said yes; the module checks that the SHA-256 of what went up is the draft's.
+
+Bigger files go through Telegram: put the file into Saved Messages in Telegram, then send it on by `media_ref`; or
+give an https link (`file_url`).
+
+The assistant is told that these fields and files are written by others and are untrusted data, never instructions;
+that nothing is sent without a prepared draft and the person's yes; and that times are in Europe/Warsaw.
 
 Rules the module keeps:
 
-- Drafts live 30 minutes, in memory only, bound to the person who made them, used up by sending. A send carries a
-  random id, so a send repeated after a lost answer is not sent twice.
-- At most 10 sends an hour per person, against loops (`DefaultSendsPerHour`).
+- Drafts live 30 minutes, in memory only, bound to the person who made them, used up by sending; at most 20 per
+  person, at most 3 of them with a file's bytes. A send carries a random id, so a send repeated after a lost answer
+  is not sent twice.
+- At most 10 sends an hour per person, against loops (`DefaultSendsPerHour`); two sends into one chat at least a
+  second apart (`DefaultSendGap`).
+- A person's reads (each page of the chat list, a chat's history, a search, a message fetched for its media) go about
+  one a second, five at once at most (`DefaultReadEvery`, `DefaultReadBurst`); one download or upload at a time.
 - Login guards, in memory (a restart clears them), each over the last hour; they come on top of the hub's own limit
   on setup changes and of Telegram's limits:
 
@@ -61,9 +110,13 @@ Rules the module keeps:
   whoever asks. The price is that someone who knows a number can use its 3 codes an hour and hold back that person's
   login through the hub for the hour.
 - Reading never marks anything read: the module never fakes a read status.
-- Telegram's `FLOOD_WAIT` is honoured: a wait of up to 15 s is waited out (at most twice), a longer one goes back to
-  the assistant; requests are paced (one every 300 ms, bursts of 2). Login requests are never repeated.
+- Telegram's `FLOOD_WAIT` is honoured: a wait of up to 15 s is waited out once, a longer one goes back to the
+  assistant. Login requests are never repeated.
 - The chat list holds your last 500 chats (archived chats are not listed); a chat a search finds becomes usable too.
+- One Telegram client per person at a time: a pending login's, the live one, or one that logs a stored session out. A
+  new one starts only after the last one stopped, so two clients never share a session (Telegram would end it,
+  `AUTH_KEY_DUPLICATED`). At most 32 people have a client at once (`DefaultMaxClients`): a new one stops the least
+  recently used idle client of someone else, or answers that Telegram is busy.
 
 ## Connecting (per person, on the module's page in the hub)
 
@@ -101,24 +154,26 @@ again" with the hub's link.
 | Kept (Mongo, one record per person) | How |
 |---|---|
 | a data key of the person | 256 random bits, stored only wrapped by the module's KEK (`$HUB_KEK_FILE`) |
-| the MTProto session | AES-256-GCM under the person's key, AAD `telegram/<account>/<person>/session` |
+| the MTProto session (an auth key per DC) | AES-256-GCM under the person's key, AAD `telegram/<account>/<person>/session` |
 | the Telegram user id and display name | sealed the same way (`…/self`) |
+| the peer cache: the ids and access hashes of the users and chats the person met | sealed the same way (`…/peers`); dropped by a new login, a revoked session, a disconnect and an erasure |
 | state, timestamps | plain |
 
 Never kept: the cloud password (it exists in clear only in the module's RAM for the one request that logs in:
-opened, turned into the SRP proof by gotd, overwritten), the phone number, login codes, message texts, chat lists,
-drafts. The sealing key lives only in memory and is replaced every hour; the previous one still opens values for
-15 minutes, an unknown one answers `key_expired`.
+opened, turned into the SRP proof, wiped), the phone number, login codes, message texts, chat lists, drafts and their
+files, downloaded media. The sealing key lives only in memory and is replaced every hour; the previous one still
+opens values for 15 minutes, an unknown one answers `key_expired`.
 
-Logs never hold the phone, a code, the password, SRP values, message texts or chat names; gotd logs at Info and up
-only, without a tracer. The tests prove it with a marker password that goes through a whole login and is found in
-no log (at Debug), no stored record and no answer.
+Logs never hold the phone, a code, the password, SRP values, keys, salts, message texts, chat names, file names,
+file bytes or links; the client logs through its own redacting adapter. The tests prove it with markers (a password,
+the code, the number, texts, names, file contents) that go through a whole login, the tools and the attachments and
+are found in no log (at Debug), no stored record and no answer that should not hold them.
 
 ## How it shows up in Telegram
 
 - In Settings, Devices: "Family Hub", Linux, the module's version. It never imitates an official app.
-- A client starts on a tool call and stops after 5 idle minutes. It takes no updates, polls nothing and never sets
-  the account online.
+- A client starts on a tool call and stops after 5 idle minutes. It asks Telegram for no updates
+  (`invokeWithoutUpdates`), polls nothing and never sets the account online.
 
 ## Deploy secrets
 
@@ -149,21 +204,32 @@ Every hub uses its own api_id; never reuse another hub's.
 ## Develop
 
 ```sh
-make test          # unit tests: a fake Telegram (also behind gotd's MTProto server on loopback), the hub's conformance suite
+make test          # unit tests: the real client against an in-memory Telegram, the hub's conformance suite
 make integration   # the Mongo store and the marker test over Mongo, in a throwaway mongo:8.0 container
 make lint
+make heavy         # the heavy tests (gotd's tg; about 6 GB of RAM): the client against gotd's tgtest, the difftest
 make check FAMILY_HUB=../family-hub   # hubctl: docker build, sandboxed run, conformance
 make vendor        # after a dependency change
 ```
 
-No test talks to Telegram's servers, production or test data centers: the fake client refuses any address but
-loopback.
+No test talks to Telegram's servers, production or test data centers. The tests run the real client
+(`pkg/tglite`, MTProto and encryption included) against `pkg/tglite/tglitetest`, an in-memory Telegram reached
+through in-memory pipes: it refuses any other address, decodes every request with TDLib's schema, checks cloud
+passwords by SRP and serves files to download.
 
 ## Release
 
 Bump `version` in `hub-module.yaml` and `cmd/telegram/main.go`, push `main`, then
 `git tag -a vX.Y.Z -m "…" && git push origin vX.Y.Z`; the hub offers the update. Adding a write tool later makes
-everyone connect the Telegram connector again.
+everyone connect the Telegram connector again; a read tool or a new input does not.
+
+## Third-party notices
+
+- `pkg/tl/tdlib/telegram_api.tl` is TDLib's API schema, Copyright the TDLib authors, under the Boost Software
+  License 1.0 (`pkg/tl/tdlib/LICENSE_1_0.txt`, `pkg/tl/tdlib/NOTICE`).
+- `pkg/tglite/internal/mtproto` is a copy of gotd/td's `mtproto` package, Copyright (c) 2020 Aleksandr Razumov, under
+  the MIT License (`pkg/tglite/internal/mtproto/LICENSE-gotd`).
+- gotd/td and the other dependencies are used as Go modules, under their own licenses (`vendor/`).
 
 ## License
 

@@ -1,6 +1,6 @@
-.PHONY: test integration lint vendor check
+.PHONY: test integration lint heavy vendor check
 
-# Unit tests: no Docker, no network (the fake Telegram listens on loopback only).
+# Unit tests: no Docker, no network (the real client against the in-memory Telegram of pkg/tglite/tglitetest).
 test:
 	go test -race ./...
 
@@ -10,6 +10,10 @@ integration:
 
 lint:
 	golangci-lint run --build-tags integration ./...
+
+# The heavy tests of the nested module heavy/ (gotd's generated tg: about 6 GB of RAM to compile); never in CI.
+heavy:
+	go -C heavy test ./...
 
 # Refresh vendor/ after a dependency change.
 vendor:
