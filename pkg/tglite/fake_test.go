@@ -15,13 +15,14 @@ import (
 	"go.uber.org/zap/zapcore"
 
 	"github.com/devXpro/telegram/pkg/tglite/internal/mtproto"
+	"github.com/devXpro/telegram/pkg/tl"
+	"github.com/devXpro/telegram/pkg/tl/tdlib"
 )
 
-// The request and answer of the tests, and the wrapper of a connection's first request.
+// The request and answer of the tests: ids outside TDLib's schema.
 const (
 	testReqID  = 0x7e570001
 	testRespID = 0x7e570002
-	testWrapID = 0x7e570003
 )
 
 type testReq struct{ N int64 }
@@ -58,32 +59,51 @@ func (r *testResp) Decode(b *bin.Buffer) error {
 	return err
 }
 
-type testWrap struct {
-	DC    int
-	Query bin.Encoder
-}
-
-func (w testWrap) Encode(b *bin.Buffer) error {
-	b.PutID(testWrapID)
-	b.PutInt(w.DC)
-	return w.Query.Encode(b)
-}
-
-// unwrap returns the test request inside in and whether it came wrapped.
+// unwrap returns the test request inside in (nil for another query) and whether it carries initConnection.
 func unwrap(in bin.Encoder) (*testReq, bool) {
-	if w, ok := in.(testWrap); ok {
-		r, _ := w.Query.(*testReq)
-		return r, true
+	p, ok := in.(prefixed)
+	if !ok {
+		panic(fmt.Sprintf("the client sent an unwrapped %T", in))
 	}
-	r, _ := in.(*testReq)
-	return r, false
+	r, _ := p.query.(*testReq)
+	return r, p.inits()
+}
+
+// tlCall decodes the TL call inside in; nil if in carries no TL call.
+func tlCall(in bin.Encoder) *tl.Object {
+	p, ok := in.(prefixed)
+	if !ok {
+		return nil
+	}
+	r, ok := p.query.(*tl.Request)
+	if !ok {
+		return nil
+	}
+	var b bin.Buffer
+	if err := r.Encode(&b); err != nil {
+		panic(err)
+	}
+	o, err := tdlib.Schema().DecodeRequest(&b, tl.DefaultLimits)
+	if err != nil {
+		panic(err)
+	}
+	return o
+}
+
+// reply answers a TL call with the object o, through the wire format.
+func reply(out bin.Decoder, o *tl.Object) error {
+	var b bin.Buffer
+	if err := tdlib.Schema().Encode(&b, o); err != nil {
+		return err
+	}
+	return out.Decode(&b)
 }
 
 // echo answers a test request with its own number, through the wire format.
 func echo(in bin.Encoder, out bin.Decoder) error {
 	req, _ := unwrap(in)
 	if req == nil {
-		return fmt.Errorf("unexpected request %T", in)
+		return fmt.Errorf("unexpected request %T", in.(prefixed).query)
 	}
 	var b bin.Buffer
 	if err := (&testResp{N: req.N}).Encode(&b); err != nil {
@@ -95,9 +115,10 @@ func echo(in bin.Encoder, out bin.Decoder) error {
 // sentReq is a request as a fake connection saw it.
 type sentReq struct {
 	dc      int
-	conn    int // the connection's number among all
-	n       int64
-	wrapped bool
+	conn    int    // the connection's number among all
+	n       int64  // of a test request
+	method  string // of a TL call
+	wrapped bool   // initConnection came with it
 }
 
 // fakeNet makes the fake connections of a test client.
@@ -209,6 +230,8 @@ func (fc *fakeConn) Invoke(ctx context.Context, in bin.Encoder, out bin.Decoder)
 	s := sentReq{dc: fc.dc, conn: fc.n, wrapped: wrapped}
 	if req != nil {
 		s.n = req.N
+	} else if call := tlCall(in); call != nil {
+		s.method = call.Name
 	}
 	fc.net.mu.Lock()
 	fc.net.sent = append(fc.net.sent, s)
@@ -276,8 +299,16 @@ func newTestClient(t *testing.T, fn *fakeNet, store SessionStore, cfg Config) *t
 	w := &waits{}
 	c.newConn = fn.newConn
 	c.wait = w.wait
+	// No help.getConfig unless a test asks for it (stale).
+	c.dcs.replace(c.cfg.DCs, farFuture)
 	return &testClient{Client: c, net: fn, waits: w, logs: logs}
 }
+
+// farFuture keeps a DC list from expiring during a test.
+var farFuture = time.Date(3000, 1, 1, 0, 0, 0, 0, time.UTC)
+
+// stale makes the client's DC list expired, so the first connection to the home DC asks for a new one.
+func (tc *testClient) stale() { tc.dcs.replace(tc.cfg.DCs, time.Time{}) }
 
 // syncBuffer is a log sink for concurrent writers.
 type syncBuffer struct {
@@ -339,16 +370,16 @@ func (tc *testClient) start(t *testing.T) (stop func() error) {
 }
 
 // call sends a test request and returns the answer's number.
-func (tc *testClient) call(ctx context.Context, n int64) (int64, error) {
+func (tc *testClient) ask(ctx context.Context, n int64) (int64, error) {
 	var resp testResp
-	err := tc.InvokeRaw(ctx, &testReq{N: n}, &resp)
+	err := tc.InvokeRaw(ctx, Call{}, &testReq{N: n}, &resp)
 	return resp.N, err
 }
 
-// callReq sends a test request as req describes it.
-func (tc *testClient) callReq(ctx context.Context, n int64, dc int, once bool) (int64, error) {
+// askCall sends a test request as call describes it.
+func (tc *testClient) askCall(ctx context.Context, n int64, call Call) (int64, error) {
 	var resp testResp
-	err := tc.invoke(ctx, request{in: &testReq{N: n}, out: &resp, dc: dc, once: once})
+	err := tc.InvokeRaw(ctx, call, &testReq{N: n}, &resp)
 	return resp.N, err
 }
 

@@ -18,6 +18,7 @@ import (
 var (
 	errIdle    = errors.New("tglite: idle connection closed")
 	errSuspect = errors.New("tglite: connection closed after a request got no answer in time")
+	errBroken  = errors.New("tglite: connection closed after it failed under a request")
 )
 
 // runState is the state of one Client.Run: a connection slot per DC.
@@ -30,6 +31,23 @@ type runState struct {
 	mu     sync.Mutex
 	dcs    map[int]*dcConn
 	closed bool
+	// imports holds a token per DC: one authorization import at a time.
+	imports map[int]chan struct{}
+	// refreshing is set while help.getConfig runs or after it succeeded in this run.
+	refreshing bool
+}
+
+// importToken returns the token of the authorization imports to dc.
+func (rs *runState) importToken(dc int) chan struct{} {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	t, ok := rs.imports[dc]
+	if !ok {
+		t = make(chan struct{}, 1)
+		t <- struct{}{}
+		rs.imports[dc] = t
+	}
+	return t
 }
 
 // isClosed reports whether Run is over.
@@ -86,10 +104,13 @@ type link struct {
 	closing  bool  // closed on purpose
 	cause    error // why it was closed on purpose
 
-	// first holds the one token of the first request, the one that carries wrapFirst; inited is set once that
-	// request got an answer.
+	// first holds the one token of the request that carries initConnection; inited is set once such a request got a
+	// result, and cleared when Telegram says it lost the connection's state.
 	first  chan struct{}
 	inited atomic.Bool
+	// session is closed when the connection reported its session (auth key and salt) for the first time.
+	session     chan struct{}
+	sessionOnce sync.Once
 }
 
 // connectError is a request that did not go out because no connection came up: it may be repeated.
@@ -145,12 +166,14 @@ func (c *Client) get(ctx context.Context, rs *runState, dc int) (*link, error) {
 // open starts a connection in slot d. rs.mu is held.
 func (c *Client) open(rs *runState, d *dcConn) *link {
 	lctx, cancel := context.WithCancelCause(rs.ctx)
-	l := &link{dc: d, cancel: cancel, ready: make(chan struct{}), first: make(chan struct{}, 1)}
+	l := &link{
+		dc: d, cancel: cancel, ready: make(chan struct{}), first: make(chan struct{}, 1),
+		session: make(chan struct{}),
+	}
 	l.first <- struct{}{}
-	l.inited.Store(c.wrapFirst == nil)
 	dc := d.id
 	dial := func(ctx context.Context) (transport.Conn, error) { return c.dial.dialDC(ctx, dc) }
-	l.conn = c.newConn(dc, dial, c.connOptions(rs, d))
+	l.conn = c.newConn(dc, dial, c.connOptions(rs, d, l))
 	d.link = l
 	rs.wg.Add(1)
 	go c.runLink(lctx, rs, l)
@@ -167,15 +190,24 @@ func (c *Client) runLink(ctx context.Context, rs *runState, l *link) {
 	c.linkDown(rs, l, err)
 }
 
-// linkUp marks the connection open: the transport is connected and the auth key is there.
+// linkUp marks the connection open: the transport is connected and the auth key is there. The first connection to
+// the home DC in a run also asks for the DC list, unless the last one has not expired yet.
 func (c *Client) linkUp(rs *runState, l *link) {
 	rs.mu.Lock()
 	l.up = true
 	l.lastUsed = c.clock.Now()
 	close(l.ready)
+	refresh := !rs.closed && !rs.refreshing && l.dc.id == c.homeDC() && !c.dcs.fresh(c.clock.Now())
+	if refresh {
+		rs.refreshing = true
+		rs.wg.Add(1)
+	}
 	rs.mu.Unlock()
 	c.connects.Add(1)
 	c.log.Debug("connected", zap.Int("dc", l.dc.id))
+	if refresh {
+		go c.refreshDCs(rs)
+	}
 }
 
 // linkDown clears the slot of a connection that ended and paces the next connect.
@@ -257,6 +289,14 @@ func (c *Client) suspect(rs *runState, l *link) {
 		c.log.Warn("no answer in time, reconnecting", zap.Int("dc", l.dc.id))
 	}
 	c.closeLink(l, errSuspect)
+}
+
+// broken closes a connection that failed under a request, so that the repeat does not find it again before mtproto
+// notices.
+func (c *Client) broken(rs *runState, l *link) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	c.closeLink(l, errBroken)
 }
 
 // closeIdleLoop closes idle connections on every tick.

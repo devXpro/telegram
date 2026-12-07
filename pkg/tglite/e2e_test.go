@@ -23,6 +23,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
+
+	"github.com/devXpro/telegram/pkg/tl"
+	"github.com/devXpro/telegram/pkg/tl/tdlib"
 )
 
 // The end-to-end tests run the real client (the copied mtproto, the dialer, the intermediate transport) against
@@ -73,7 +76,105 @@ type mtServer struct {
 	requests  []int64
 	seqs      []msgSeq // of the test requests
 	conns     map[transport.Conn]bool
+	connCount int
+	calls     []serverCall
+	// peers are the addresses help.getConfig lists; nil: this server's.
+	peers []DCOption
 }
+
+// serverCall is a request as the server got it: the wrappers around its method, outermost first.
+type serverCall struct {
+	conn      int // the server's connection number
+	layer     int // 0 without invokeWithLayer
+	init      *initInfo
+	noUpdates bool
+	wrappers  []uint32
+	method    string // "test" or the TL method
+}
+
+// initInfo is what initConnection said.
+type initInfo struct {
+	apiID                                                     int
+	model, system, appVersion, systemLang, langPack, langCode string
+}
+
+// unwrapCall reads the generic wrappers off b, leaving b at the method.
+func unwrapCall(b *bin.Buffer) (serverCall, error) {
+	var c serverCall
+	for {
+		id, err := b.PeekID()
+		if err != nil {
+			return c, err
+		}
+		switch id {
+		case idInvokeWithLayer:
+			if err := b.ConsumeID(id); err != nil {
+				return c, err
+			}
+			if c.layer, err = b.Int(); err != nil {
+				return c, err
+			}
+		case idInitConnection:
+			if err := b.ConsumeID(id); err != nil {
+				return c, err
+			}
+			flags, err := b.Int()
+			if err != nil {
+				return c, err
+			}
+			if flags != 0 {
+				return c, fmt.Errorf("initConnection flags %d", flags)
+			}
+			in := &initInfo{}
+			if in.apiID, err = b.Int(); err != nil {
+				return c, err
+			}
+			for _, s := range []*string{&in.model, &in.system, &in.appVersion, &in.systemLang, &in.langPack, &in.langCode} {
+				if *s, err = b.String(); err != nil {
+					return c, err
+				}
+			}
+			c.init = in
+		case idInvokeWithoutUpdates:
+			if err := b.ConsumeID(id); err != nil {
+				return c, err
+			}
+			c.noUpdates = true
+		default:
+			return c, nil
+		}
+		c.wrappers = append(c.wrappers, id)
+	}
+}
+
+// received returns the requests the server got, in order.
+func (s *mtServer) received() []serverCall {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]serverCall(nil), s.calls...)
+}
+
+// config is what help.getConfig answers: the peers, or this server alone.
+func (s *mtServer) config() *tl.Object {
+	s.mu.Lock()
+	peers := s.peers
+	s.mu.Unlock()
+	if peers == nil {
+		peers = []DCOption{s.option()}
+	}
+	opts := make([]*tl.Object, 0, len(peers))
+	for _, p := range peers {
+		opts = append(opts, tl.Obj("dcOption", tl.F("id", p.ID), tl.F("ip_address", p.IP), tl.F("port", p.Port),
+			tl.F("static", true)))
+	}
+	return zeroObject("config", tl.F("dc_options", opts), tl.F("this_dc", s.dc%testDCShift),
+		tl.F("test_mode", s.dc > testDCShift), tl.F("expires", int(time.Now().Add(time.Hour).Unix())))
+}
+
+// tlAnswer is a TL object as an answer.
+type tlAnswer struct{ o *tl.Object }
+
+func (a tlAnswer) Encode(b *bin.Buffer) error { return tdlib.Schema().Encode(b, a.o) }
 
 func newMTServer(t *testing.T, dc int) *mtServer {
 	t.Helper()
@@ -199,6 +300,7 @@ func (r *replayConn) Recv(ctx context.Context, b *bin.Buffer) error {
 // srvConn is the server's side of one connection.
 type srvConn struct {
 	s    *mtServer
+	n    int
 	conn transport.Conn
 	key  serverKey
 
@@ -210,6 +312,8 @@ type srvConn struct {
 func (s *mtServer) serve(ctx context.Context, c transport.Conn) {
 	s.mu.Lock()
 	s.conns[c] = true
+	n := s.connCount
+	s.connCount++
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
@@ -217,7 +321,7 @@ func (s *mtServer) serve(ctx context.Context, c transport.Conn) {
 		s.mu.Unlock()
 		_ = c.Close()
 	}()
-	sc := &srvConn{s: s, conn: c}
+	sc := &srvConn{s: s, n: n, conn: c}
 	for {
 		var b bin.Buffer
 		if err := c.Recv(ctx, &b); err != nil || b.Len() < 8 {
@@ -311,30 +415,60 @@ func (sc *srvConn) handle(ctx context.Context, msgID int64, seqNo int, data []by
 		return sc.send(ctx, proto.MessageFromServer, false, &mt.Pong{MsgID: msgID, PingID: p.PingID})
 	case mt.RPCDropAnswerRequestTypeID:
 		return sc.result(ctx, msgID, &mt.RPCAnswerDroppedRunning{})
-	case testReqID:
-		var r testReq
-		if err := r.Decode(b); err != nil {
-			return err
-		}
-		sc.s.mu.Lock()
-		sc.s.requests = append(sc.s.requests, r.N)
-		sc.s.seqs = append(sc.s.seqs, msgSeq{msgID: msgID, seqNo: seqNo})
-		sc.s.mu.Unlock()
-		var res bin.Encoder = &testResp{N: r.N}
-		if e := sc.s.answer(r.N); e != nil {
-			res = e
-		}
-		if err := sc.result(ctx, msgID, res); err != nil {
-			return err
-		}
-		if sc.s.push {
-			return sc.send(ctx, proto.MessageFromServer, true, testUpdate{})
-		}
-		return nil
 	default:
-		sc.s.t.Errorf("server: unexpected message %#x", id)
-		return nil
+		return sc.call(ctx, msgID, seqNo, b)
 	}
+}
+
+// call answers a request: the test request, or help.getConfig.
+func (sc *srvConn) call(ctx context.Context, msgID int64, seqNo int, b *bin.Buffer) error {
+	s := sc.s
+	c, err := unwrapCall(b)
+	if err != nil {
+		s.t.Errorf("server: bad wrappers: %v", err)
+		return err
+	}
+	c.conn = sc.n
+	id, err := b.PeekID()
+	if err != nil {
+		return err
+	}
+	if id != testReqID {
+		o, err := tdlib.Schema().DecodeRequest(b, tl.DefaultLimits)
+		if err != nil {
+			s.t.Errorf("server: unexpected message %#x: %v", id, err)
+			return nil
+		}
+		c.method = o.Name
+		s.mu.Lock()
+		s.calls = append(s.calls, c)
+		s.mu.Unlock()
+		if !o.Is("help.getConfig") {
+			return sc.result(ctx, msgID, &mt.RPCError{ErrorCode: 400, ErrorMessage: "METHOD_NOT_EXPECTED"})
+		}
+		return sc.result(ctx, msgID, tlAnswer{s.config()})
+	}
+	var r testReq
+	if err := r.Decode(b); err != nil {
+		return err
+	}
+	c.method = "test"
+	s.mu.Lock()
+	s.calls = append(s.calls, c)
+	s.requests = append(s.requests, r.N)
+	s.seqs = append(s.seqs, msgSeq{msgID: msgID, seqNo: seqNo})
+	s.mu.Unlock()
+	var res bin.Encoder = &testResp{N: r.N}
+	if e := s.answer(r.N); e != nil {
+		res = e
+	}
+	if err := sc.result(ctx, msgID, res); err != nil {
+		return err
+	}
+	if s.push {
+		return sc.send(ctx, proto.MessageFromServer, true, testUpdate{})
+	}
+	return nil
 }
 
 // result answers request msgID.
@@ -376,12 +510,18 @@ func (l *e2eLogs) logger() *zap.Logger {
 		zap.DebugLevel))
 }
 
-// e2eClient is a real client of the servers, with short backoffs; its logs go to logs.
+// e2eClient is a real client of the servers, with short backoffs; its logs go to logs. Each server's config lists
+// them all.
 func e2eClient(t *testing.T, logs *e2eLogs, store SessionStore, env Env, servers ...*mtServer) *Client {
 	t.Helper()
 	var opts []DCOption
 	for _, s := range servers {
 		opts = append(opts, s.option())
+	}
+	for _, s := range servers {
+		s.mu.Lock()
+		s.peers = opts
+		s.mu.Unlock()
 	}
 	c, err := New(Config{
 		AppID: 1, AppHash: "0123456789abcdef", Env: env, Store: store,
@@ -403,7 +543,7 @@ func startClient(t *testing.T, c *Client) (stop func() error) {
 
 func e2eCall(ctx context.Context, c *Client, n int64) (int64, error) {
 	var resp testResp
-	err := c.InvokeRaw(ctx, &testReq{N: n}, &resp)
+	err := c.InvokeRaw(ctx, Call{}, &testReq{N: n}, &resp)
 	return resp.N, err
 }
 
@@ -465,6 +605,56 @@ func TestE2ETestDCs(t *testing.T) {
 	n, err := e2eCall(ctx, c, 1)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), n)
+	// The test DCs' config says test mode, which a test client takes.
+	eventually(t, func() bool { return c.Stats().ConfigRefreshes == 1 }, "list refreshed")
+}
+
+func TestE2EWrappers(t *testing.T) {
+	ctx := testCtx(t)
+	logs := &e2eLogs{}
+	srv := newMTServer(t, 2)
+	device := Device{Model: "Synthetic Model", System: "Synthetic OS", AppVersion: "9.8.7", LangCode: "pl"}
+	c, err := New(Config{
+		AppID: 4321, AppHash: "0123456789abcdef", Store: sharedStore(srv), Device: device,
+		DCs: []DCOption{srv.option()}, PublicKeys: []*rsa.PublicKey{&srv.rsa.PublicKey}, Logger: logs.logger(),
+	})
+	require.NoError(t, err)
+	startClient(t, c)
+
+	for i := range 3 {
+		_, err := e2eCall(ctx, c, int64(i))
+		require.NoError(t, err)
+	}
+	eventually(t, func() bool { return c.Stats().ConfigRefreshes == 1 }, "list refreshed")
+	srv.drop()
+	for i := 3; i < 5; i++ {
+		_, err := e2eCall(ctx, c, int64(i))
+		require.NoError(t, err)
+	}
+
+	// Per connection: the first request starts with invokeWithLayer(initConnection(…)); every request asks for no
+	// updates right around its method.
+	seen := map[int]bool{}
+	var methods []string
+	for _, call := range srv.received() {
+		methods = append(methods, call.method)
+		require.True(t, call.noUpdates, "%+v", call)
+		if !seen[call.conn] {
+			seen[call.conn] = true
+			require.Equal(t, []uint32{idInvokeWithLayer, idInitConnection, idInvokeWithoutUpdates}, call.wrappers)
+			require.Equal(t, tdlib.Layer, call.layer)
+			require.Equal(t, &initInfo{
+				apiID: 4321, model: device.Model, system: device.System, appVersion: device.AppVersion,
+				systemLang: "pl", langPack: "", langCode: "pl",
+			}, call.init)
+			continue
+		}
+		require.Equal(t, []uint32{idInvokeWithoutUpdates}, call.wrappers, "%+v", call)
+		require.Nil(t, call.init)
+	}
+	require.Len(t, seen, 2, "two connections")
+	require.ElementsMatch(t, []string{"help.getConfig", "test", "test", "test", "test", "test"}, methods)
+	require.Zero(t, c.Stats().UpdatesDropped)
 }
 
 func TestE2EUpdatesDropped(t *testing.T) {

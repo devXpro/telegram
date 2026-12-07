@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"strings"
 	"time"
 
@@ -87,6 +89,9 @@ const (
 	// actRetrySent repeats the request after a backoff: it was sent, but the connection broke or no answer came in
 	// time. Its fate is unknown, so only a request that may be repeated is.
 	actRetrySent
+	// actReinit repeats the request once behind initConnection: Telegram lost the connection's state
+	// (CONNECTION_NOT_INITED, CONNECTION_LAYER_INVALID) and refused it, as gotd and Telegram Desktop handle it.
+	actReinit
 )
 
 func (a action) String() string {
@@ -107,6 +112,8 @@ func (a action) String() string {
 		return "retry_server"
 	case actRetrySent:
 		return "retry_sent"
+	case actReinit:
+		return "reinit"
 	default:
 		return fmt.Sprintf("action(%d)", int(a))
 	}
@@ -125,6 +132,7 @@ type verdict struct {
 var (
 	homeMigrate = []string{"PHONE_MIGRATE", "USER_MIGRATE", "NETWORK_MIGRATE"}
 	floodWaits  = []string{"FLOOD_WAIT", "FLOOD_PREMIUM_WAIT", "FLOOD_TEST_PHONE_WAIT", "SLOWMODE_WAIT"}
+	notInited   = []string{"CONNECTION_NOT_INITED", "CONNECTION_LAYER_INVALID"}
 	// revokedTypes are the errors after which the session's authorization is gone: the same list as gotd's
 	// telegram.IsAuthLost. SESSION_PASSWORD_NEEDED (401 too) is a login step, not a lost session, and is not here.
 	revokedTypes = []string{
@@ -140,8 +148,10 @@ func classify(err error) verdict {
 		return classifyRPC(rpcErr)
 	}
 	switch {
-	case errors.Is(err, errTimeout), errors.Is(err, rpc.ErrResultLost), errors.Is(err, rpc.ErrEngineClosed):
-		// No answer in time, or the connection closed after the request was written: Telegram may have run it.
+	case errors.Is(err, errTimeout), errors.Is(err, rpc.ErrResultLost), errors.Is(err, rpc.ErrEngineClosed),
+		isTransport(err):
+		// No answer in time, or the connection failed or closed around the request: Telegram may have run it (a
+		// failed write may be mtproto's resend of a request that went out before).
 		return verdict{act: actRetrySent}
 	default:
 		return verdict{act: actFail}
@@ -155,6 +165,8 @@ func classifyRPC(e *tgerr.Error) verdict {
 		v.act, v.dc = actMigrateHome, e.Argument
 	case e.IsType("FILE_MIGRATE") && e.Argument > 0:
 		v.act, v.dc = actMigrateFile, e.Argument
+	case e.IsOneOf(notInited...):
+		v.act = actReinit
 	case e.IsOneOf(floodWaits...):
 		v.act, v.wait = actFloodWait, time.Duration(e.Argument)*time.Second
 	case e.IsOneOf(revokedTypes...):
@@ -179,6 +191,23 @@ func revoked(e *tgerr.Error) error {
 // unavailable wraps the cause of an unavailable Telegram.
 func unavailable(err error) error {
 	return fmt.Errorf("%w: %w", ErrUnavailable, err)
+}
+
+// isTransport reports whether err is the connection failing under a request: a network error of a write or read,
+// or the peer closing it. A context's end is not one (context.DeadlineExceeded is a net.Error too).
+func isTransport(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var op *net.OpError
+	return errors.As(err, &op) || errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+// isNotInited reports whether Telegram refused a request because it lost the connection's state.
+func isNotInited(err error) bool {
+	e, ok := tgerr.As(err)
+	return ok && e.IsOneOf(notInited...)
 }
 
 // isAnswer reports whether err still proves that the connection works: Telegram answered (an RPC error is an

@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"syscall"
 	"testing"
 	"time"
 
@@ -48,7 +51,18 @@ func TestClassify(t *testing.T) {
 		{tgerr.New(400, "PEER_ID_INVALID"), actFail, 0, 0},
 		{tgerr.New(403, "CHAT_WRITE_FORBIDDEN"), actFail, 0, 0},
 		{fmt.Errorf("wrapped: %w", tgerr.New(420, "FLOOD_WAIT_3")), actFloodWait, 0, 3 * time.Second},
+		{tgerr.New(400, "CONNECTION_NOT_INITED"), actReinit, 0, 0},
+		{tgerr.New(400, "CONNECTION_LAYER_INVALID"), actReinit, 0, 0},
+		{tgerr.New(400, "CONNECTION_API_ID_INVALID"), actFail, 0, 0},
 		{errTimeout, actRetrySent, 0, 0},
+		{fmt.Errorf("retryUntilAck: send: %w", &net.OpError{Op: "write", Net: "tcp", Err: syscall.EPIPE}),
+			actRetrySent, 0, 0},
+		{fmt.Errorf("read: %w", io.EOF), actRetrySent, 0, 0},
+		{fmt.Errorf("read: %w", io.ErrUnexpectedEOF), actRetrySent, 0, 0},
+		{fmt.Errorf("send: %w", net.ErrClosed), actRetrySent, 0, 0},
+		// A context's end is the caller's, not the connection's.
+		{context.DeadlineExceeded, actFail, 0, 0},
+		{&net.OpError{Op: "read", Net: "tcp", Err: context.DeadlineExceeded}, actFail, 0, 0},
 		{fmt.Errorf("send: %w", rpc.ErrEngineClosed), actRetrySent, 0, 0},
 		{fmt.Errorf("engine forcibly closed: %w: %w", rpc.ErrResultLost, context.Canceled), actRetrySent, 0, 0},
 		{context.Canceled, actFail, 0, 0},

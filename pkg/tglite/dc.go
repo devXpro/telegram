@@ -7,6 +7,7 @@ import (
 	"net"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/gotd/td/transport"
@@ -93,21 +94,47 @@ func SeedDCs(env Env) []DCOption {
 // errUnknownDC is a DC the table has no usable address of.
 var errUnknownDC = errors.New("tglite: no address for the DC")
 
-// dcTable is the client's list of DC addresses. It does not change yet: phase B refreshes it from help.getConfig.
+// dcTable is the client's list of DC addresses: the seeds, then what help.getConfig says.
 type dcTable struct {
+	mu   sync.RWMutex
 	opts []DCOption
+	// expires is when Telegram wants the list asked for again; zero for the seeds.
+	expires time.Time
 }
 
 func newDCTable(opts []DCOption) *dcTable {
 	return &dcTable{opts: slices.Clone(opts)}
 }
 
+// replace takes a new list from help.getConfig.
+func (t *dcTable) replace(opts []DCOption, expires time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.opts = slices.Clone(opts)
+	t.expires = expires
+}
+
+// fresh reports whether the list came from a config that has not expired at now.
+func (t *dcTable) fresh(now time.Time) bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return now.Before(t.expires)
+}
+
 // candidates are the addresses of DC id for a normal connection, in the order to try: no media-only, CDN or
 // obfuscated-only addresses; IPv4 before IPv6, static before others (as gotd), otherwise in list order; no
 // duplicates.
 func (t *dcTable) candidates(id int) []DCOption {
+	t.mu.RLock()
+	out := usable(t.opts, id)
+	t.mu.RUnlock()
+	return out
+}
+
+// usable are the addresses of DC id in opts for a normal connection, in the order to try (see candidates).
+func usable(opts []DCOption, id int) []DCOption {
 	var out []DCOption
-	for _, o := range t.opts {
+	for _, o := range opts {
 		if o.ID == id && !o.MediaOnly && !o.CDN && !o.TCPOOnly {
 			out = append(out, o)
 		}

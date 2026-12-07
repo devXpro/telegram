@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -60,26 +62,28 @@ func TestLazyOpen(t *testing.T) {
 	tc.start(t)
 	require.Zero(t, fn.connCount(), "nothing connects before a request")
 
-	n, err := tc.call(ctx, 7)
+	n, err := tc.ask(ctx, 7)
 	require.NoError(t, err)
 	require.Equal(t, int64(7), n)
 	require.Equal(t, 1, fn.connCount())
 	require.Equal(t, 2, fn.conn(0).dc, "the home DC first")
 
-	_, err = tc.call(ctx, 8)
+	_, err = tc.ask(ctx, 8)
 	require.NoError(t, err)
 	require.Equal(t, 1, fn.connCount(), "the connection is kept")
 
 	// Another DC gets its own connection, on demand.
-	n, err = tc.callReq(ctx, 9, 4, false)
+	n, err = tc.askCall(ctx, 9, Call{DC: 4})
 	require.NoError(t, err)
 	require.Equal(t, int64(9), n)
 	require.Equal(t, 2, fn.connCount())
 	require.Equal(t, 4, fn.conn(1).dc)
-	_, err = tc.call(ctx, 10)
+	_, err = tc.ask(ctx, 10)
 	require.NoError(t, err)
 	require.Equal(t, 2, fn.connCount())
-	require.Equal(t, []sentReq{{dc: 2, n: 7}, {dc: 2, n: 8}, {dc: 4, conn: 1, n: 9}, {dc: 2, n: 10}}, fn.requests())
+	require.Equal(t, []sentReq{
+		{dc: 2, n: 7, wrapped: true}, {dc: 2, n: 8}, {dc: 4, conn: 1, n: 9, wrapped: true}, {dc: 2, n: 10},
+	}, fn.requests())
 	require.Equal(t, int64(2), tc.Stats().Connects)
 }
 
@@ -92,8 +96,11 @@ func TestConcurrentInvokes(t *testing.T) {
 		inflight int
 		all      = make(chan struct{})
 	)
-	// No request is answered before all of them are in flight on the connection.
+	// No request is answered before all of them are in flight on the connection (the one that inits it aside).
 	fn.answer = func(ctx context.Context, _ *fakeConn, in bin.Encoder, out bin.Decoder) error {
+		if _, wrapped := unwrap(in); wrapped {
+			return echo(in, out)
+		}
 		mu.Lock()
 		inflight++
 		if inflight == n {
@@ -109,11 +116,13 @@ func TestConcurrentInvokes(t *testing.T) {
 	}
 	tc := newTestClient(t, fn, nil, Config{})
 	tc.start(t)
+	_, err := tc.ask(ctx, -1)
+	require.NoError(t, err)
 
 	errs := make(chan error, n)
 	for i := range n {
 		go func() {
-			got, err := tc.call(ctx, int64(i))
+			got, err := tc.ask(ctx, int64(i))
 			if err == nil && got != int64(i) {
 				err = fmt.Errorf("request %d got %d", i, got)
 			}
@@ -142,7 +151,7 @@ func TestIdleClose(t *testing.T) {
 	tc.start(t)
 	rs := tc.run.Load()
 
-	_, err := tc.call(ctx, 1)
+	_, err := tc.ask(ctx, 1)
 	require.NoError(t, err)
 	first := fn.conn(0)
 
@@ -157,7 +166,7 @@ func TestIdleClose(t *testing.T) {
 	// A request in flight keeps its connection however long it takes.
 	done := make(chan error, 1)
 	go func() {
-		_, err := tc.call(ctx, 99)
+		_, err := tc.ask(ctx, 99)
 		done <- err
 	}()
 	eventually(t, func() bool { return len(fn.requests()) == 2 }, "request 99 sent")
@@ -181,22 +190,55 @@ func TestIdleClose(t *testing.T) {
 	}, "slot cleared")
 
 	// The next request opens a new one.
-	_, err = tc.call(ctx, 2)
+	_, err = tc.ask(ctx, 2)
 	require.NoError(t, err)
 	require.Equal(t, 2, fn.connCount())
 	require.Empty(t, tc.waits.all(), "closing on purpose is no failure")
 }
 
-// slotFree waits until the connection slot of dc is empty.
-func slotFree(t *testing.T, tc *testClient, dc int) {
+// slotFree waits until the connection slot of the home DC (2) is empty.
+func slotFree(t *testing.T, tc *testClient) {
 	t.Helper()
 	rs := tc.run.Load()
 	eventually(t, func() bool {
 		rs.mu.Lock()
 		defer rs.mu.Unlock()
-		d, ok := rs.dcs[dc]
+		d, ok := rs.dcs[DefaultHomeDC]
 		return ok && d.link == nil
 	}, "slot cleared")
+}
+
+func TestWriteFailureRetriedOnNewConnection(t *testing.T) {
+	ctx := testCtx(t)
+	pipe := &net.OpError{Op: "write", Net: "tcp", Err: syscall.EPIPE}
+	fn := newFakeNet()
+	fn.answer = func(_ context.Context, fc *fakeConn, in bin.Encoder, out bin.Decoder) error {
+		if req, _ := unwrap(in); req.N == 1 && fc.n == 0 {
+			// The peer closed the connection: the write fails before mtproto notices.
+			return fmt.Errorf("rpcDoRequest: retryUntilAck: send: write: %w", pipe)
+		}
+		return echo(in, out)
+	}
+	tc := newTestClient(t, fn, nil, Config{})
+	tc.start(t)
+
+	n, err := tc.ask(ctx, 1)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), n)
+	require.True(t, closed(fn.conn(0).dead), "the failed connection is closed")
+	require.Equal(t, 2, fn.connCount())
+	require.Equal(t, int64(1), tc.Stats().Retries)
+
+	// A request that may run once is not repeated: the failed write may have been a resend.
+	tc2 := newTestClient(t, newFakeNet(), nil, Config{})
+	tc2.net.answer = func(_ context.Context, _ *fakeConn, _ bin.Encoder, _ bin.Decoder) error {
+		return fmt.Errorf("retryUntilAck: %w", pipe)
+	}
+	tc2.start(t)
+	_, err = tc2.askCall(ctx, 2, Call{Once: true})
+	require.ErrorIs(t, err, ErrUnavailable)
+	require.ErrorIs(t, err, syscall.EPIPE)
+	require.Len(t, tc2.net.requests(), 1)
 }
 
 func TestReconnect(t *testing.T) {
@@ -205,15 +247,15 @@ func TestReconnect(t *testing.T) {
 	tc := newTestClient(t, fn, nil, Config{})
 	tc.start(t)
 
-	_, err := tc.call(ctx, 1)
+	_, err := tc.ask(ctx, 1)
 	require.NoError(t, err)
 	first := fn.conn(0)
 	first.drop <- io.ErrUnexpectedEOF
 	require.True(t, closed(first.dead))
-	slotFree(t, tc, 2)
+	slotFree(t, tc)
 
 	// It had answered, so the next request reconnects at once.
-	n, err := tc.call(ctx, 2)
+	n, err := tc.ask(ctx, 2)
 	require.NoError(t, err)
 	require.Equal(t, int64(2), n)
 	require.Equal(t, 2, fn.connCount())
@@ -235,16 +277,16 @@ func TestReconnectAfterSilentConnection(t *testing.T) {
 
 	// The first connection comes up but answers nothing, then breaks.
 	short, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
-	_, err := tc.call(short, 1)
+	_, err := tc.ask(short, 1)
 	cancel()
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	first := fn.conn(0)
 	first.drop <- io.ErrUnexpectedEOF
 	require.True(t, closed(first.dead))
-	slotFree(t, tc, 2)
+	slotFree(t, tc)
 
 	// That counts as a failed connect: the next one waits a backoff first.
-	_, err = tc.call(ctx, 2)
+	_, err = tc.ask(ctx, 2)
 	require.NoError(t, err)
 	got := tc.waits.all()
 	require.Len(t, got, 1)
@@ -265,7 +307,7 @@ func TestConnectFailures(t *testing.T) {
 	tc := newTestClient(t, fn, nil, Config{})
 	tc.start(t)
 
-	n, err := tc.call(ctx, 5)
+	n, err := tc.ask(ctx, 5)
 	require.NoError(t, err)
 	require.Equal(t, int64(5), n)
 	require.Equal(t, 3, fn.connCount())
@@ -292,19 +334,19 @@ func TestConnectFailuresExhausted(t *testing.T) {
 	tc := newTestClient(t, fn, nil, Config{})
 	tc.start(t)
 
-	_, err := tc.call(ctx, 5)
+	_, err := tc.ask(ctx, 5)
 	require.ErrorIs(t, err, ErrUnavailable)
 	require.ErrorIs(t, err, refused)
 	require.Equal(t, 3, fn.connCount(), "the attempt and MaxRetries repeats")
 
 	// Nothing went out, so a request that may run once is repeated too.
-	_, err = tc.callReq(ctx, 6, 0, true)
+	_, err = tc.askCall(ctx, 6, Call{Once: true})
 	require.ErrorIs(t, err, ErrUnavailable)
 	require.Equal(t, 6, fn.connCount())
 	require.Empty(t, fn.requests())
 
 	// A DC without addresses is not tried again.
-	_, err = tc.callReq(ctx, 7, 9, false)
+	_, err = tc.askCall(ctx, 7, Call{DC: 9})
 	require.ErrorIs(t, err, ErrUnavailable)
 	require.ErrorIs(t, err, errUnknownDC)
 	require.Equal(t, 7, fn.connCount())
@@ -320,7 +362,7 @@ func TestNotRunning(t *testing.T) {
 		return echo(in, out)
 	}
 	tc := newTestClient(t, fn, nil, Config{})
-	_, err := tc.call(ctx, 1)
+	_, err := tc.ask(ctx, 1)
 	require.ErrorIs(t, err, ErrNotRunning)
 
 	stop := tc.start(t)
@@ -329,19 +371,19 @@ func TestNotRunning(t *testing.T) {
 	// A request in flight when Run ends is cut short.
 	done := make(chan error, 1)
 	go func() {
-		_, err := tc.call(ctx, 7)
+		_, err := tc.ask(ctx, 7)
 		done <- err
 	}()
 	eventually(t, func() bool { return len(fn.requests()) == 1 }, "request 7 sent")
 	require.NoError(t, stop())
 	require.ErrorIs(t, <-done, ErrNotRunning)
 	require.True(t, closed(fn.conn(0).dead), "Run closed its connection")
-	_, err = tc.call(ctx, 1)
+	_, err = tc.ask(ctx, 1)
 	require.ErrorIs(t, err, ErrNotRunning)
 
 	// It runs again, with new connections.
 	tc.start(t)
-	n, err := tc.call(ctx, 2)
+	n, err := tc.ask(ctx, 2)
 	require.NoError(t, err)
 	require.Equal(t, int64(2), n)
 	require.Equal(t, 2, fn.connCount())
@@ -366,19 +408,18 @@ func TestFirstRequestWrapped(t *testing.T) {
 		return echo(in, out)
 	}
 	tc := newTestClient(t, fn, nil, Config{})
-	tc.wrapFirst = func(dc int, q bin.Encoder) bin.Encoder { return testWrap{DC: dc, Query: q} }
 	tc.start(t)
 
-	// The first request carries the wrapper; the others wait for its answer.
+	// The first request carries initConnection; the others wait for its answer.
 	errs := make(chan error, 5)
 	go func() {
-		_, err := tc.call(ctx, 1)
+		_, err := tc.ask(ctx, 1)
 		errs <- err
 	}()
 	eventually(t, func() bool { return len(fn.requests()) == 1 }, "request 1 sent")
 	for i := 2; i <= 5; i++ {
 		go func() {
-			_, err := tc.call(ctx, int64(i))
+			_, err := tc.ask(ctx, int64(i))
 			errs <- err
 		}()
 	}
@@ -396,10 +437,10 @@ func TestFirstRequestWrapped(t *testing.T) {
 
 	// Every new connection wraps its first request again.
 	fn.conn(0).drop <- io.EOF
-	slotFree(t, tc, 2)
-	_, err := tc.call(ctx, 6)
+	slotFree(t, tc)
+	_, err := tc.ask(ctx, 6)
 	require.NoError(t, err)
-	_, err = tc.call(ctx, 7)
+	_, err = tc.ask(ctx, 7)
 	require.NoError(t, err)
 	reqs = fn.requests()
 	require.Equal(t, []sentReq{{dc: 2, conn: 1, n: 6, wrapped: true}, {dc: 2, conn: 1, n: 7}}, reqs[5:])
@@ -407,20 +448,59 @@ func TestFirstRequestWrapped(t *testing.T) {
 
 func TestFirstRequestFailedWrapsAgain(t *testing.T) {
 	ctx := testCtx(t)
+	invalid := tgerr.New(400, "PEER_ID_INVALID")
 	fn := newFakeNet()
-	fn.script(tgerr.New(400, "CONNECTION_LAYER_INVALID"))
+	fn.script(invalid)
 	tc := newTestClient(t, fn, nil, Config{})
-	tc.wrapFirst = func(dc int, q bin.Encoder) bin.Encoder { return testWrap{DC: dc, Query: q} }
 	tc.start(t)
 
-	_, err := tc.call(ctx, 1)
-	require.True(t, tgerr.Is(err, "CONNECTION_LAYER_INVALID"))
+	// An error is no result: the next request carries initConnection again.
+	_, err := tc.ask(ctx, 1)
+	require.Same(t, invalid, err)
 	for _, n := range []int64{2, 3} {
-		_, err = tc.call(ctx, n)
+		_, err = tc.ask(ctx, n)
 		require.NoError(t, err)
 	}
 	require.Equal(t, []sentReq{{dc: 2, n: 1, wrapped: true}, {dc: 2, n: 2, wrapped: true}, {dc: 2, n: 3}},
 		fn.requests())
+}
+
+func TestReinitWhenTelegramLostTheConnection(t *testing.T) {
+	for _, typ := range []string{"CONNECTION_NOT_INITED", "CONNECTION_LAYER_INVALID"} {
+		t.Run(typ, func(t *testing.T) {
+			ctx := testCtx(t)
+			fn := newFakeNet()
+			fn.script(nil, tgerr.New(400, typ))
+			tc := newTestClient(t, fn, nil, Config{})
+			tc.start(t)
+
+			_, err := tc.ask(ctx, 1)
+			require.NoError(t, err)
+			// The server lost the connection's state: the request goes again, once, behind initConnection.
+			n, err := tc.askCall(ctx, 2, Call{Once: true})
+			require.NoError(t, err)
+			require.Equal(t, int64(2), n)
+			_, err = tc.ask(ctx, 3)
+			require.NoError(t, err)
+			require.Equal(t, []sentReq{
+				{dc: 2, n: 1, wrapped: true}, {dc: 2, n: 2}, {dc: 2, n: 2, wrapped: true}, {dc: 2, n: 3},
+			}, fn.requests())
+			require.Empty(t, tc.waits.all())
+		})
+	}
+}
+
+func TestReinitOnce(t *testing.T) {
+	ctx := testCtx(t)
+	notInited := tgerr.New(400, "CONNECTION_NOT_INITED")
+	fn := newFakeNet()
+	fn.script(notInited, notInited)
+	tc := newTestClient(t, fn, nil, Config{})
+	tc.start(t)
+
+	_, err := tc.ask(ctx, 1)
+	require.Same(t, notInited, err)
+	require.Len(t, fn.requests(), 2)
 }
 
 func TestRequestTimeout(t *testing.T) {
@@ -440,7 +520,7 @@ func TestRequestTimeout(t *testing.T) {
 	tc.start(t)
 
 	// No answer in time: the connection is taken for dead, closed, and the request goes out on a new one.
-	n, err := tc.call(ctx, 3)
+	n, err := tc.ask(ctx, 3)
 	require.NoError(t, err)
 	require.Equal(t, int64(3), n)
 	require.True(t, closed(fn.conn(0).dead))
@@ -450,7 +530,7 @@ func TestRequestTimeout(t *testing.T) {
 	require.Contains(t, tc.logs.String(), "no answer in time, reconnecting")
 
 	// A request that may run once has no deadline: it waits for its answer.
-	n, err = tc.callReq(ctx, 4, 0, true)
+	n, err = tc.askCall(ctx, 4, Call{Once: true})
 	require.NoError(t, err)
 	require.Equal(t, int64(4), n)
 	require.Equal(t, 2, fn.connCount())
@@ -468,7 +548,7 @@ func TestRequestTimeoutOnce(t *testing.T) {
 	// With no deadline of its own, a request that may run once ends with its context.
 	short, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer cancel()
-	_, err := tc.callReq(short, 1, 0, true)
+	_, err := tc.askCall(short, 1, Call{Once: true})
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Equal(t, 1, fn.connCount())
 	require.Len(t, fn.requests(), 1)
@@ -488,7 +568,7 @@ func TestUpdatesDropped(t *testing.T) {
 	}
 	tc := newTestClient(t, fn, nil, Config{})
 	tc.start(t)
-	_, err := tc.call(ctx, 1)
+	_, err := tc.ask(ctx, 1)
 	require.NoError(t, err)
 	require.Equal(t, int64(3), tc.Stats().UpdatesDropped)
 }
@@ -500,7 +580,7 @@ func TestNewSessionSaved(t *testing.T) {
 	tc := newTestClient(t, fn, store, Config{})
 	stop := tc.start(t)
 
-	_, err := tc.call(ctx, 1)
+	_, err := tc.ask(ctx, 1)
 	require.NoError(t, err)
 	// The new key is saved while Run runs, not only at its end.
 	eventually(t, func() bool { return store.Saves() == 1 }, "key saved")
@@ -527,7 +607,7 @@ func TestStoredSessionUsed(t *testing.T) {
 	tc := newTestClient(t, fn, store, Config{})
 	stop := tc.start(t)
 
-	_, err := tc.call(ctx, 1)
+	_, err := tc.ask(ctx, 1)
 	require.NoError(t, err)
 	opt := fn.conn(0).opt
 	require.Equal(t, 4, fn.conn(0).dc, "the stored home DC")
@@ -548,7 +628,7 @@ func TestTestDCsShifted(t *testing.T) {
 	fn := newFakeNet()
 	tc := newTestClient(t, fn, nil, Config{Env: Test})
 	tc.start(t)
-	_, err := tc.call(ctx, 1)
+	_, err := tc.ask(ctx, 1)
 	require.NoError(t, err)
 	require.Equal(t, 10002, fn.conn(0).opt.DC)
 }
@@ -568,7 +648,7 @@ func TestSessionSaveFails(t *testing.T) {
 	tc := newTestClient(t, fn, &saveFailingStore{err: broken}, Config{})
 	stop := tc.start(t)
 
-	_, err := tc.call(ctx, 1)
+	_, err := tc.ask(ctx, 1)
 	require.NoError(t, err, "a failed save does not fail requests")
 	require.ErrorIs(t, stop(), broken)
 	require.Contains(t, tc.logs.String(), "session not saved")
@@ -593,9 +673,9 @@ func TestSessionStateOnePerSlot(t *testing.T) {
 	fn := newFakeNet()
 	tc := newTestClient(t, fn, nil, Config{})
 	tc.start(t)
-	_, err := tc.call(ctx, 1)
+	_, err := tc.ask(ctx, 1)
 	require.NoError(t, err)
-	_, err = tc.callReq(ctx, 2, 3, false)
+	_, err = tc.askCall(ctx, 2, Call{DC: 3})
 	require.NoError(t, err)
 	a, b := fn.conn(0).opt.SessionState, fn.conn(1).opt.SessionState
 	require.NotNil(t, a)

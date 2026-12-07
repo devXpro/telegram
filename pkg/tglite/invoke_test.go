@@ -42,7 +42,7 @@ func TestMigrateHome(t *testing.T) {
 			tc := newTestClient(t, fn, store, Config{})
 			tc.start(t)
 
-			n, err := tc.call(ctx, 1)
+			n, err := tc.ask(ctx, 1)
 			require.NoError(t, err)
 			require.Equal(t, int64(1), n)
 			require.Equal(t, []int{2, 4}, dcs(fn.requests()))
@@ -52,26 +52,11 @@ func TestMigrateHome(t *testing.T) {
 			require.Equal(t, 4, s.HomeDC)
 			require.Equal(t, 4, tc.Session().HomeDC)
 
-			_, err = tc.call(ctx, 2)
+			_, err = tc.ask(ctx, 2)
 			require.NoError(t, err)
 			require.Equal(t, []int{2, 4, 4}, dcs(fn.requests()))
 		})
 	}
-}
-
-func TestMigrateHomeLoggedIn(t *testing.T) {
-	ctx := testCtx(t)
-	fn := newFakeNet()
-	fn.answer = byDC(map[int]error{2: tgerr.New(303, "USER_MIGRATE_4")})
-	store := NewMemoryStore(Session{HomeDC: 2, UserID: 77, DCs: map[int]DCAuth{2: dcAuthOf(testKey(2), testSalt)}})
-	tc := newTestClient(t, fn, store, Config{})
-	tc.start(t)
-
-	// The authorization lives on DC 2: moving needs an export and import first (phase B).
-	_, err := tc.call(ctx, 1)
-	require.True(t, tgerr.Is(err, "USER_MIGRATE"))
-	require.Equal(t, []int{2}, dcs(fn.requests()))
-	require.Equal(t, 2, tc.Session().HomeDC)
 }
 
 func TestMigrateHomeOnlyForHomeRequests(t *testing.T) {
@@ -81,7 +66,7 @@ func TestMigrateHomeOnlyForHomeRequests(t *testing.T) {
 	tc := newTestClient(t, fn, nil, Config{})
 	tc.start(t)
 
-	_, err := tc.callReq(ctx, 1, 3, false)
+	_, err := tc.askCall(ctx, 1, Call{DC: 3})
 	require.True(t, tgerr.Is(err, "NETWORK_MIGRATE"))
 	require.Equal(t, []int{3}, dcs(fn.requests()))
 	require.Equal(t, 2, tc.Session().HomeDC)
@@ -94,7 +79,7 @@ func TestMigrateFile(t *testing.T) {
 	tc := newTestClient(t, fn, nil, Config{})
 	tc.start(t)
 
-	n, err := tc.call(ctx, 1)
+	n, err := tc.ask(ctx, 1)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), n)
 	require.Equal(t, []int{2, 3}, dcs(fn.requests()))
@@ -111,7 +96,7 @@ func TestMigrateHopsBounded(t *testing.T) {
 	tc := newTestClient(t, fn, nil, Config{})
 	tc.start(t)
 
-	_, err := tc.call(ctx, 1)
+	_, err := tc.ask(ctx, 1)
 	require.True(t, tgerr.Is(err, "PHONE_MIGRATE"))
 	require.Equal(t, []int{2, 3, 4, 5}, dcs(fn.requests()))
 }
@@ -151,7 +136,7 @@ func TestFloodWait(t *testing.T) {
 			c := newTestClient(t, fn, nil, Config{Limits: tc.limits})
 			c.start(t)
 
-			_, err := c.callReq(ctx, 1, 0, tc.once)
+			_, err := c.askCall(ctx, 1, Call{Once: tc.once})
 			if tc.wait == 0 {
 				require.NoError(t, err)
 			} else {
@@ -184,7 +169,7 @@ func TestFloodWaitCanceled(t *testing.T) {
 	}
 	tc.start(t)
 
-	_, err := tc.call(ctx, 1)
+	_, err := tc.ask(ctx, 1)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Len(t, fn.requests(), 1)
 }
@@ -201,7 +186,7 @@ func TestSessionRevoked(t *testing.T) {
 			tc := newTestClient(t, fn, nil, Config{})
 			tc.start(t)
 
-			_, err := tc.call(ctx, 1)
+			_, err := tc.ask(ctx, 1)
 			require.ErrorIs(t, err, ErrSessionRevoked)
 			require.NotErrorIs(t, err, ErrAuthKeyDuplicated)
 			require.True(t, tgerr.Is(err, typ))
@@ -217,7 +202,7 @@ func TestAuthKeyDuplicated(t *testing.T) {
 	tc := newTestClient(t, fn, nil, Config{})
 	tc.start(t)
 
-	_, err := tc.call(ctx, 1)
+	_, err := tc.ask(ctx, 1)
 	require.ErrorIs(t, err, ErrSessionRevoked)
 	require.ErrorIs(t, err, ErrAuthKeyDuplicated)
 	require.Len(t, fn.requests(), 1)
@@ -230,7 +215,7 @@ func TestFileReference(t *testing.T) {
 	tc := newTestClient(t, fn, nil, Config{})
 	tc.start(t)
 
-	_, err := tc.call(ctx, 1)
+	_, err := tc.ask(ctx, 1)
 	var fr *FileReferenceError
 	require.ErrorAs(t, err, &fr)
 	require.Equal(t, "FILE_REFERENCE_EXPIRED", fr.Err.Type)
@@ -266,7 +251,7 @@ func TestRetries(t *testing.T) {
 			c := newTestClient(t, fn, nil, Config{})
 			c.start(t)
 
-			n, err := c.callReq(ctx, 1, 0, tc.once)
+			n, err := c.askCall(ctx, 1, Call{Once: tc.once})
 			require.Len(t, fn.requests(), tc.requests)
 			if tc.fail == nil {
 				require.NoError(t, err)
@@ -297,9 +282,9 @@ func TestOtherErrorsAsIs(t *testing.T) {
 	tc := newTestClient(t, fn, nil, Config{MaxRetries: 5})
 	tc.start(t)
 
-	_, err := tc.call(ctx, 1)
+	_, err := tc.ask(ctx, 1)
 	require.Same(t, invalid, err)
-	_, err = tc.call(ctx, 2)
+	_, err = tc.ask(ctx, 2)
 	require.Same(t, decode, err)
 	require.Len(t, fn.requests(), 2)
 	require.Empty(t, tc.waits.all())
@@ -313,7 +298,7 @@ func TestNoRetries(t *testing.T) {
 	tc := newTestClient(t, fn, nil, Config{MaxRetries: -1})
 	tc.start(t)
 
-	_, err := tc.call(ctx, 1)
+	_, err := tc.ask(ctx, 1)
 	require.ErrorIs(t, err, ErrUnavailable)
 	require.Len(t, fn.requests(), 1)
 }
@@ -327,7 +312,7 @@ func TestNoSecretsInLogs(t *testing.T) {
 	tc := newTestClient(t, fn, store, Config{})
 	stop := tc.start(t)
 
-	_, err := tc.call(ctx, 1)
+	_, err := tc.ask(ctx, 1)
 	require.NoError(t, err)
 	fn.conn(0).drop <- errors.New("read: connection reset")
 	require.NoError(t, stop())

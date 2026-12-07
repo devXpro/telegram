@@ -5,6 +5,7 @@ import (
 	"crypto/rsa"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"net"
 	"sync"
@@ -18,6 +19,8 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/devXpro/telegram/pkg/tglite/internal/mtproto"
+	"github.com/devXpro/telegram/pkg/tl"
+	"github.com/devXpro/telegram/pkg/tl/tdlib"
 )
 
 // Defaults of a Config.
@@ -30,6 +33,14 @@ const (
 	DefaultMaxFloodWait   = 30 * time.Second
 )
 
+// Defaults of a Device.
+const (
+	DefaultDeviceModel = "Family Hub"
+	DefaultSystem      = "Linux"
+	DefaultAppVersion  = "1.0"
+	DefaultLangCode    = "en"
+)
+
 const (
 	// dialPerAddress bounds the TCP connect to one address of a DC.
 	dialPerAddress = 10 * time.Second
@@ -37,6 +48,9 @@ const (
 	maxHops = 3
 	// saveTimeout bounds the last save of the session when Run returns.
 	saveTimeout = 10 * time.Second
+	// sessionWait bounds the wait, after the first answer on a new connection, for its auth key to reach the session
+	// (new_session_created and the answer are handled concurrently).
+	sessionWait = time.Second
 	// testDCShift is added to the DC id in the key exchange with Telegram's test DCs (as gotd and MTProxy do).
 	testDCShift = 10000
 )
@@ -46,7 +60,8 @@ type Config struct {
 	// AppID and AppHash identify the application (my.telegram.org). Required.
 	AppID   int
 	AppHash string
-	// Device describes the client to Telegram.
+	// Device describes the client to Telegram, in the initConnection that starts every connection. Its empty fields
+	// take the defaults (DefaultDeviceModel and the others).
 	Device Device
 	// Env selects Telegram's production or test DCs. Default Production.
 	Env Env
@@ -82,13 +97,32 @@ type Config struct {
 	Backoff Backoff
 }
 
-// Device describes the client to Telegram in initConnection. Not sent yet: the wrapper of a connection's first request
-// that carries it comes with the TL schema package.
+// Device describes the client to Telegram in initConnection; Telegram shows it in the account's list of sessions.
 type Device struct {
-	Model      string
-	System     string
+	// Model is device_model. Default "Family Hub".
+	Model string
+	// System is system_version. Default "Linux".
+	System string
+	// AppVersion is app_version: the module's version. Default "1.0".
 	AppVersion string
-	LangCode   string
+	// LangCode is lang_code and system_lang_code (lang_pack stays empty). Default "en".
+	LangCode string
+}
+
+func (d Device) withDefaults() Device {
+	if d.Model == "" {
+		d.Model = DefaultDeviceModel
+	}
+	if d.System == "" {
+		d.System = DefaultSystem
+	}
+	if d.AppVersion == "" {
+		d.AppVersion = DefaultAppVersion
+	}
+	if d.LangCode == "" {
+		d.LangCode = DefaultLangCode
+	}
+	return d
 }
 
 // Limits bound what the client accepts from Telegram.
@@ -109,6 +143,10 @@ type Stats struct {
 	Retries int64
 	// FloodWaits counts the flood waits the client waited out.
 	FloodWaits int64
+	// ConfigRefreshes counts the DC lists taken from help.getConfig.
+	ConfigRefreshes int64
+	// AuthImports counts the authorizations exported from the home DC and imported on another.
+	AuthImports int64
 }
 
 // errAlreadyRunning is a second Run while one runs.
@@ -138,9 +176,11 @@ type Client struct {
 	msgID      *proto.MessageIDGen
 	// newConn makes the connection of a DC; tests replace it.
 	newConn func(dc int, dial mtproto.Dialer, opt mtproto.Options) conn
-	// wrapFirst, when set, wraps the first request sent on every new connection (phase B: invokeWithLayer and
-	// initConnection).
-	wrapFirst func(dc int, query bin.Encoder) bin.Encoder
+	// schema is TDLib's API schema (layer tdlib.Layer); limits bound the decoding of answers.
+	schema *tl.Schema
+	limits tl.Limits
+	// initPrefix starts the first request of every connection (see wrap.go).
+	initPrefix []byte
 
 	running atomic.Bool
 	run     atomic.Pointer[runState]
@@ -156,12 +196,14 @@ type Client struct {
 	connectFailures atomic.Int64
 	retries         atomic.Int64
 	floodWaits      atomic.Int64
+	configRefreshes atomic.Int64
+	authImports     atomic.Int64
 }
 
 // New checks cfg and returns a client; nothing connects before Run.
 func New(cfg Config) (*Client, error) {
 	switch {
-	case cfg.AppID <= 0 || cfg.AppHash == "":
+	case cfg.AppID <= 0 || cfg.AppID > math.MaxInt32 || cfg.AppHash == "":
 		return nil, errors.New("tglite: the app id and hash are required")
 	case cfg.Store == nil:
 		return nil, errors.New("tglite: a session store is required")
@@ -178,6 +220,10 @@ func New(cfg Config) (*Client, error) {
 		}
 		keys = append(keys, exchange.PublicKey{RSA: k})
 	}
+	schema, err := tdlib.Load()
+	if err != nil {
+		return nil, fmt.Errorf("tglite: load the API schema: %w", err)
+	}
 	c := &Client{
 		cfg:   cfg,
 		log:   cfg.Logger.Named("tglite"),
@@ -188,6 +234,9 @@ func New(cfg Config) (*Client, error) {
 		newConn: func(_ int, dial mtproto.Dialer, opt mtproto.Options) conn {
 			return mtproto.New(dial, opt)
 		},
+		schema:     schema,
+		limits:     tl.DefaultLimits,
+		initPrefix: initPrefix(cfg.AppID, cfg.Device),
 	}
 	c.dial = dialer{table: c.dcs, dial: cfg.Dial, perAddr: dialPerAddress}
 	c.wait = c.sleep
@@ -201,6 +250,7 @@ func (cfg Config) withDefaults() Config {
 	if cfg.Logger == nil {
 		cfg.Logger = zap.NewNop()
 	}
+	cfg.Device = cfg.Device.withDefaults()
 	if cfg.HomeDC == 0 {
 		cfg.HomeDC = DefaultHomeDC
 	}
@@ -261,7 +311,7 @@ func (c *Client) Run(ctx context.Context, f func(ctx context.Context) error) err
 	// The run's context ends only here, after f: a ctx canceled while f winds down must not break the connections
 	// under requests that are still finishing, nor let them reconnect.
 	rctx, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
-	rs := &runState{ctx: rctx, dcs: map[int]*dcConn{}, kick: make(chan struct{}, 1)}
+	rs := &runState{ctx: rctx, dcs: map[int]*dcConn{}, kick: make(chan struct{}, 1), imports: map[int]chan struct{}{}}
 	tick := c.clock.Ticker(max(c.cfg.IdleTimeout/4, time.Second))
 	rs.wg.Add(2)
 	go c.closeIdleLoop(rs, tick)
@@ -307,6 +357,8 @@ func (c *Client) Stats() Stats {
 		ConnectFailures: c.connectFailures.Load(),
 		Retries:         c.retries.Load(),
 		FloodWaits:      c.floodWaits.Load(),
+		ConfigRefreshes: c.configRefreshes.Load(),
+		AuthImports:     c.authImports.Load(),
 	}
 }
 
@@ -333,8 +385,8 @@ func (c *Client) protoDC(dc int) int {
 	return dc
 }
 
-// connOptions are the mtproto options of a new connection to d.
-func (c *Client) connOptions(rs *runState, d *dcConn) mtproto.Options {
+// connOptions are the mtproto options of a new connection l in slot d.
+func (c *Client) connOptions(rs *runState, d *dcConn, l *link) mtproto.Options {
 	c.mu.Lock()
 	a := c.sess.DCs[d.id]
 	c.mu.Unlock()
@@ -342,7 +394,7 @@ func (c *Client) connOptions(rs *runState, d *dcConn) mtproto.Options {
 		DC:          c.protoDC(d.id),
 		PublicKeys:  c.keys,
 		Logger:      newGotdLog(c.log.Named("mtproto").With(zap.Int("dc", d.id))),
-		Handler:     connHandler{c: c, rs: rs, dc: d.id},
+		Handler:     connHandler{c: c, rs: rs, l: l},
 		DialTimeout: c.cfg.ConnectTimeout,
 		Clock:       c.clock,
 		ServerTime:  c.serverTime,
@@ -358,14 +410,15 @@ func (c *Client) connOptions(rs *runState, d *dcConn) mtproto.Options {
 	return opt
 }
 
-// connHandler gets what a connection of dc receives besides answers.
+// connHandler gets what connection l receives besides answers.
 type connHandler struct {
 	c  *Client
 	rs *runState
-	dc int
+	l  *link
 }
 
-// OnMessage drops what Telegram pushes on its own (updates): the client reads on demand. Only the count is kept.
+// OnMessage drops what Telegram pushes on its own (updates): the client reads on demand. Only the count is kept;
+// every request asks for no updates, so the count should stay near zero.
 func (h connHandler) OnMessage(*bin.Buffer) error {
 	h.c.updatesDropped.Add(1)
 	return nil
@@ -373,7 +426,8 @@ func (h connHandler) OnMessage(*bin.Buffer) error {
 
 // OnSession takes the connection's auth key and salt into the session.
 func (h connHandler) OnSession(s mtproto.Session) error {
-	h.c.onSession(h.rs, h.dc, s)
+	h.c.onSession(h.rs, h.l.dc.id, s)
+	h.l.sessionOnce.Do(func() { close(h.l.session) })
 	return nil
 }
 
