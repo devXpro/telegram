@@ -2,6 +2,7 @@ package core_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"strconv"
 	"strings"
@@ -35,8 +36,8 @@ type mediaWorld struct {
 	secret                                                      *tglitetest.Chat
 }
 
-func newMediaWorld(t *testing.T) *mediaWorld {
-	w := &mediaWorld{world: newWorld(t)}
+func newMediaWorld(t *testing.T, mod ...func(*core.Config)) *mediaWorld {
+	w := &mediaWorld{world: newWorld(t, mod...)}
 	f, bob := w.fake, w.bob.Peer()
 	w.photo = f.AddPhoto(tglitetest.PhotoSize{Type: "m", W: 320, H: 240, Data: jpegM},
 		tglitetest.PhotoSize{Type: "x", W: 800, H: 600, Data: jpegX},
@@ -306,4 +307,31 @@ func TestNoForwardsActions(t *testing.T) {
 	}
 	require.Equal(t, []string{"saving content restricted", "saving content allowed",
 		"asks to restrict saving content", "asks to allow saving content (the request expired)"}, got)
+}
+
+// TestMediaCallsAreBoundedModuleWide (SR-tglite I3): at most MaxMediaCalls telegram_media calls run in the module at
+// once; one more waits for a slot, and says busy when its time is up.
+func TestMediaCallsAreBoundedModuleWide(t *testing.T) {
+	w := newMediaWorld(t, func(cfg *core.Config) { cfg.MaxMediaCalls = 1 })
+	inside, hold := make(chan struct{}), make(chan struct{})
+	w.fake.Before("upload.getFile", func() { close(inside); <-hold })
+	first := make(chan error, 1)
+	go func() {
+		_, err := w.svc.Media(w.ctx(), w.c, w.ref(w.pngMsg), "")
+		first <- err
+	}()
+	select {
+	case <-inside: // the first call downloads, holding the module's one slot
+	case <-time.After(20 * time.Second):
+		t.Fatal("the first call never reached upload.getFile")
+	}
+	ctx, cancel := context.WithTimeout(w.ctx(), 100*time.Millisecond)
+	_, err := w.svc.Media(ctx, w.c, w.ref(w.photoMsg), "")
+	cancel()
+	require.Equal(t, "busy", refusal(t, err))
+	require.Contains(t, err.Error(), "Too many photos and files")
+	close(hold)
+	require.NoError(t, <-first)
+	m, _ := w.media(w.ref(w.photoMsg), "")
+	require.Equal(t, "image", m.Content, "the slot is free again")
 }

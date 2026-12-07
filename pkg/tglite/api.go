@@ -31,7 +31,7 @@ func (call Call) request(in bin.Encoder, out bin.Decoder) request {
 }
 
 // Invoke calls a method of Telegram's API (TDLib's schema, layer tdlib.Layer) on the home DC and returns its result,
-// decoded under tl.DefaultLimits. See InvokeCall.
+// decoded under Config.Limits.Decode (tl.DefaultLimits by default). See InvokeCall.
 func (c *Client) Invoke(ctx context.Context, method string, args ...tl.Field) (tl.Value, error) {
 	return c.InvokeCall(ctx, Call{}, method, args...)
 }

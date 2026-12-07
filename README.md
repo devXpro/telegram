@@ -100,6 +100,9 @@ Rules the module keeps:
   second apart (`DefaultSendGap`).
 - A person's reads (each page of the chat list, a chat's history, a search, a message fetched for its media) go about
   one a second, five at once at most (`DefaultReadEvery`, `DefaultReadBurst`); one download or upload at a time.
+- The whole module runs at most 4 `telegram_media` calls at once (`DefaultMaxMediaCalls`; one more waits up to 30 s,
+  then answers `busy`), and decodes one answer of Telegram into at most 256 Ki values (`tgclient.MaxNodes`, a quarter
+  of the codec's default).
 - Login guards, in memory (a restart clears them), each over the last hour; they come on top of the hub's own limit
   on setup changes and of Telegram's limits:
 

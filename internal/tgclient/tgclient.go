@@ -25,6 +25,11 @@ import (
 // MaxFloodWait is the longest FLOOD_WAIT a client waits out by itself.
 const MaxFloodWait = 15 * time.Second
 
+// MaxNodes bounds the values one answer of Telegram may decode into, a quarter of the default (tl.DefaultLimits): a
+// page of 100 messages with entities and photos, 100 users and 100 channels decodes into about 7,500, and up to 32
+// people's clients share the container's memory.
+const MaxNodes = 256 << 10
+
 // ErrNotReached is in the chain of a request's error when no connection to Telegram could even be opened: nothing of
 // the request went out (a login code request that never reached Telegram costs no code).
 var ErrNotReached = errors.New("tgclient: Telegram was not reached")
@@ -97,7 +102,7 @@ func (d *TgliteDialer) config(store tglite.SessionStore) tglite.Config {
 		Device:  Device(d.cfg.Version),
 		Store:   store,
 		Logger:  d.cfg.Log,
-		Limits:  tglite.Limits{MaxFloodWait: MaxFloodWait},
+		Limits:  tglite.Limits{MaxFloodWait: MaxFloodWait, Decode: tl.Limits{MaxNodes: MaxNodes}},
 	}
 	if d.cfg.Options != nil {
 		d.cfg.Options(&cfg)

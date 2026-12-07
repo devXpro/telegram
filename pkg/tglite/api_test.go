@@ -38,6 +38,26 @@ func TestInvoke(t *testing.T) {
 	require.Len(t, fn.requests(), 1, "nothing went out")
 }
 
+// TestInvokeDecodeLimits: Config.Limits.Decode bounds every answer; its zero fields keep tl.DefaultLimits'.
+func TestInvokeDecodeLimits(t *testing.T) {
+	ctx := testCtx(t)
+	for _, c := range []struct {
+		limits tl.Limits
+		ok     bool
+	}{{tl.Limits{}, true}, {tl.Limits{MaxNodes: 64}, true}, {tl.Limits{MaxNodes: 2}, false}} {
+		fn := newFakeNet()
+		fn.answer = (&authDCs{t: t}).answer
+		tc := newTestClient(t, fn, nil, Config{Limits: Limits{Decode: c.limits}})
+		tc.start(t)
+		_, err := tc.Invoke(ctx, "help.getNearestDc") // nearestDc: an object and three fields
+		if c.ok {
+			require.NoError(t, err, c.limits)
+			continue
+		}
+		require.ErrorIs(t, err, tl.ErrLimit, c.limits)
+	}
+}
+
 func TestInvokeBadAnswer(t *testing.T) {
 	ctx := testCtx(t)
 	fn := newFakeNet()

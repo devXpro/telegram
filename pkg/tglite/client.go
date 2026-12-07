@@ -130,6 +130,9 @@ type Limits struct {
 	// MaxFloodWait is the longest FLOOD_WAIT the client waits out by itself (once per request); a longer one comes
 	// back as *FloodWaitError. Default 30 s; negative: never wait.
 	MaxFloodWait time.Duration
+	// Decode bounds the decoding of every answer: depth, values (MaxNodes) and bytes. Its zero fields take
+	// tl.DefaultLimits' values; an answer beyond them fails its request.
+	Decode tl.Limits
 }
 
 // Stats are counters of a Client since New.
@@ -235,7 +238,7 @@ func New(cfg Config) (*Client, error) {
 			return mtproto.New(dial, opt)
 		},
 		schema:     schema,
-		limits:     tl.DefaultLimits,
+		limits:     cfg.Limits.Decode, // zero fields: tl.DefaultLimits' values
 		initPrefix: initPrefix(cfg.AppID, cfg.Device),
 	}
 	c.dial = dialer{table: c.dcs, dial: cfg.Dial, perAddr: dialPerAddress}

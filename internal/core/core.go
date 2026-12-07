@@ -62,6 +62,9 @@ const (
 	DefaultReadBurst = 5
 	// DefaultSendGap is the least time between two sends of a person into one chat.
 	DefaultSendGap = time.Second
+	// DefaultMaxMediaCalls bounds the telegram_media calls the whole module runs at once: each holds an image of up
+	// to 5 MiB, then its base64 in the answer.
+	DefaultMaxMediaCalls = 4
 
 	// ModuleID is the manifest's id, used for the sealed fields' label when HUB_MODULE_ID is not set.
 	ModuleID = "telegram"
@@ -110,7 +113,7 @@ type Config struct {
 	LoginTTL, IdleStop, DraftTTL, KeyRotate, KeyGrace           time.Duration
 	SendsPerHour, CodesPerHour, CodesPerAccount, CodesPerNumber int
 	CodesPerModule, WrongCodes, PasswordsPerHour                int
-	MaxClients, ReadBurst                                       int
+	MaxClients, ReadBurst, MaxMediaCalls                        int
 	ReadEvery, SendGap                                          time.Duration
 }
 
@@ -125,6 +128,9 @@ type Service struct {
 
 	mu     sync.Mutex
 	people map[Caller]*person
+
+	// media holds a slot per telegram_media call that runs (MaxMediaCalls).
+	media chan struct{}
 
 	// guard counts the login codes the module asked for in the last hour: all of them, per account, and per number
 	// by the SHA-256 of the number in international form (the number itself is not kept).
@@ -199,7 +205,7 @@ func New(cfg Config) (*Service, error) {
 		{&cfg.CodesPerAccount, DefaultCodesPerAccount}, {&cfg.CodesPerNumber, DefaultCodesPerNumber},
 		{&cfg.CodesPerModule, DefaultCodesPerModule}, {&cfg.WrongCodes, DefaultWrongCodes},
 		{&cfg.PasswordsPerHour, DefaultPasswordsPerHour}, {&cfg.MaxClients, DefaultMaxClients},
-		{&cfg.ReadBurst, DefaultReadBurst},
+		{&cfg.ReadBurst, DefaultReadBurst}, {&cfg.MaxMediaCalls, DefaultMaxMediaCalls},
 	}
 	for _, n := range counts {
 		if *n.v <= 0 {
@@ -211,7 +217,8 @@ func New(cfg Config) (*Service, error) {
 		return nil, err
 	}
 	s := &Service{cfg: cfg, st: cfg.Store, log: cfg.Log, now: cfg.Now, warsaw: warsaw, people: map[Caller]*person{},
-		byAccount: map[string][]time.Time{}, byNumber: map[[sha256.Size]byte][]time.Time{}}
+		byAccount: map[string][]time.Time{}, byNumber: map[[sha256.Size]byte][]time.Time{},
+		media: make(chan struct{}, cfg.MaxMediaCalls)}
 	s.keys = &keyRing{gen: cfg.NewSealKey, now: cfg.Now, rotate: cfg.KeyRotate, grace: cfg.KeyGrace}
 	return s, nil
 }

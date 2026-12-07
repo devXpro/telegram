@@ -204,3 +204,18 @@ func TestDialFollowsItsContext(t *testing.T) {
 	c.Close()
 	<-c.Done()
 }
+
+// TestDecodeLimit (SR-tglite I3): the module's clients decode Telegram's answers into at most MaxNodes values, a
+// quarter of tl.DefaultLimits', and keep the other defaults.
+func TestDecodeLimit(t *testing.T) {
+	var got tglite.Limits
+	fake := tglitetest.New()
+	d, err := tgclient.New(tgclient.Config{AppID: 4242, AppHash: appHash, Version: "1.2.3",
+		Options: func(cfg *tglite.Config) { got = cfg.Limits; fake.Configure(cfg) }}) // in memory: no network
+	require.NoError(t, err)
+	c, err := d.Dial(testCtx(t), &tglite.MemoryStore{})
+	require.NoError(t, err)
+	c.Close()
+	require.Equal(t, tglite.Limits{MaxFloodWait: tgclient.MaxFloodWait, Decode: tl.Limits{MaxNodes: 256 << 10}}, got)
+	require.Less(t, tgclient.MaxNodes, tl.DefaultLimits.MaxNodes)
+}

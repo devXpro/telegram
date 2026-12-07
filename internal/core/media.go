@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -158,6 +159,11 @@ func (s *Service) Media(ctx context.Context, c Caller, ref, size string) (MediaA
 		return MediaAnswer{}, &Error{Code: "bad_size", Words: "size is x (up to 800 px, the default) or y (up to " +
 			"1280 px), for a photo."}
 	}
+	release, err := s.mediaSlot(ctx)
+	if err != nil {
+		return MediaAnswer{}, err
+	}
+	defer release()
 	return run(ctx, s, c, fileTimeout, func(ctx context.Context, p *person, l *live) (MediaAnswer, error) {
 		m, ch, err := s.mediaMessage(ctx, p, l, ref)
 		if err != nil {
@@ -205,6 +211,9 @@ func (s *Service) Media(ctx context.Context, c Caller, ref, size string) (MediaA
 			return MediaAnswer{}, err
 		}
 		var buf bytes.Buffer
+		if loc.Size > 0 { // the declared size, at most limit (checked above): no doubling of a growing buffer
+			buf.Grow(int(loc.Size))
+		}
 		info, err := l.conn.Download(ctx, loc, &buf, limit, refresh)
 		done()
 		var refErr *tglite.FileReferenceError
@@ -235,6 +244,21 @@ func (s *Service) Media(ctx context.Context, c Caller, ref, size string) (MediaA
 		ans.Note = "Its bytes are " + info.MIME + ", not an image or a text the assistant reads."
 		return MediaAnswer{Text: encode(ans)}, nil
 	})
+}
+
+// mediaSlot takes one of the module's MaxMediaCalls telegram_media slots, for everyone together: each call holds an
+// image's bytes in memory. It waits up to callTimeout; call the returned function when the call is done.
+func (s *Service) mediaSlot(ctx context.Context) (func(), error) {
+	t := time.NewTimer(callTimeout)
+	defer t.Stop()
+	select {
+	case s.media <- struct{}{}:
+		return func() { <-s.media }, nil
+	case <-ctx.Done():
+	case <-t.C:
+	}
+	return nil, &Error{Code: "busy", Words: "Too many photos and files are being fetched on this hub right now. Try " +
+		"again in a few seconds."}
 }
 
 // locate finds the bytes of a media on Telegram from its photo or document object; refreshed objects go through it
