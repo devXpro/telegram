@@ -69,6 +69,52 @@ func Run(t *testing.T, open func(t *testing.T) store.Store) {
 		require.NoError(t, s.Revoke(ctx, "acc_a", "per_9", 1), "revoking an unknown person is fine")
 	})
 
+	t.Run("peers", func(t *testing.T) {
+		s := open(t)
+		require.NoError(t, s.SetPeers(ctx, "acc_a", "per_1", []byte("sealed-peers-0")))
+		got, err := s.Peers(ctx, "acc_a", "per_1")
+		require.NoError(t, err)
+		assert.Empty(t, got, "a peer cache write never creates a person")
+
+		require.NoError(t, s.Put(ctx, alice))
+		got, err = s.Peers(ctx, "acc_a", "per_1")
+		require.NoError(t, err)
+		assert.Empty(t, got)
+		require.NoError(t, s.SetPeers(ctx, "acc_a", "per_1", []byte("sealed-peers-1")))
+		got, err = s.Peers(ctx, "acc_a", "per_1")
+		require.NoError(t, err)
+		assert.Equal(t, []byte("sealed-peers-1"), got)
+		p, err := s.Get(ctx, "acc_a", "per_1")
+		require.NoError(t, err)
+		assert.Equal(t, alice, p, "the record itself is unchanged")
+		got, err = s.Peers(ctx, "acc_a", "per_2")
+		require.NoError(t, err)
+		assert.Empty(t, got, "another person's")
+
+		require.NoError(t, s.Put(ctx, alice), "a new login")
+		got, err = s.Peers(ctx, "acc_a", "per_1")
+		require.NoError(t, err)
+		assert.Empty(t, got, "a new login starts with no peer cache")
+
+		require.NoError(t, s.SetPeers(ctx, "acc_a", "per_1", []byte("sealed-peers-2")))
+		require.NoError(t, s.Revoke(ctx, "acc_a", "per_1", 7000))
+		got, err = s.Peers(ctx, "acc_a", "per_1")
+		require.NoError(t, err)
+		assert.Empty(t, got, "a revoked session drops the cache")
+		require.NoError(t, s.SetPeers(ctx, "acc_a", "per_1", []byte("late")))
+		got, err = s.Peers(ctx, "acc_a", "per_1")
+		require.NoError(t, err)
+		assert.Empty(t, got, "and a client that still runs does not write it back")
+
+		require.NoError(t, s.Put(ctx, alice))
+		require.NoError(t, s.SetPeers(ctx, "acc_a", "per_1", []byte("sealed-peers-3")))
+		require.NoError(t, s.Delete(ctx, "acc_a", "per_1"))
+		require.NoError(t, s.Put(ctx, alice))
+		got, err = s.Peers(ctx, "acc_a", "per_1")
+		require.NoError(t, err)
+		assert.Empty(t, got, "an erased person's cache is gone")
+	})
+
 	t.Run("delete", func(t *testing.T) {
 		s := open(t)
 		bob := alice

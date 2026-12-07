@@ -1,7 +1,7 @@
 // Package store keeps what the module must remember of a person between requests: their wrapped data key, their
-// sealed MTProto session, their sealed account id and display name, the connection state and its time. Everything
-// is keyed by (account, person); nothing else of a person is ever written: no phone number, login code, password,
-// message, chat list or draft.
+// sealed MTProto session, their sealed account id and display name, their sealed peer cache (the access hashes of
+// the users and chats they met), the connection state and its time. Everything is keyed by (account, person);
+// nothing else of a person is ever written: no phone number, login code, password, message, chat list or draft.
 package store
 
 import (
@@ -39,8 +39,14 @@ type Store interface {
 	// SetSession replaces the sealed session of a connected person; nil removes it. A person without a record, or
 	// whose session was revoked, is left as is: a client that outlives its person never brings the record back.
 	SetSession(ctx context.Context, account, person string, sealed []byte) error
-	// Revoke marks a person's session as ended at time at (Unix ms) and removes the sealed session.
+	// Revoke marks a person's session as ended at time at (Unix ms) and removes the sealed session and peer cache.
 	Revoke(ctx context.Context, account, person string, at int64) error
+	// Peers returns the sealed peer cache of a connected person; nil when there is none (also for a person without a
+	// record, or revoked). Put, Revoke and Delete drop it.
+	Peers(ctx context.Context, account, person string) ([]byte, error)
+	// SetPeers replaces the sealed peer cache of a connected person; a person without a record, or revoked, is left
+	// as is, like SetSession.
+	SetPeers(ctx context.Context, account, person string, sealed []byte) error
 	// Delete removes a person's record; a person without one is fine.
 	Delete(ctx context.Context, account, person string) error
 	// People lists the persons of an account that have a record.

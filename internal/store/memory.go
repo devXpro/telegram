@@ -11,12 +11,15 @@ import (
 type Memory struct {
 	mu     sync.Mutex
 	people map[[2]string]Person
+	peers  map[[2]string][]byte
 }
 
 var _ Store = (*Memory)(nil)
 
 // NewMemory returns an empty memory store.
-func NewMemory() *Memory { return &Memory{people: map[[2]string]Person{}} }
+func NewMemory() *Memory {
+	return &Memory{people: map[[2]string]Person{}, peers: map[[2]string][]byte{}}
+}
 
 func clonePerson(p Person) Person {
 	p.Key = bytes.Clone(p.Key)
@@ -40,8 +43,16 @@ func (m *Memory) Get(_ context.Context, account, person string) (Person, error) 
 func (m *Memory) Put(_ context.Context, p Person) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.people[[2]string{p.Account, p.Person}] = clonePerson(p)
+	k := [2]string{p.Account, p.Person}
+	m.people[k] = clonePerson(p)
+	delete(m.peers, k)
 	return nil
+}
+
+// connected reports whether k is a connected person; call with m.mu held.
+func (m *Memory) connected(k [2]string) bool {
+	p, ok := m.people[k]
+	return ok && p.State == StateConnected
 }
 
 // SetSession implements Store.
@@ -49,10 +60,10 @@ func (m *Memory) SetSession(_ context.Context, account, person string, sealed []
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	k := [2]string{account, person}
-	p, ok := m.people[k]
-	if !ok || p.State != StateConnected {
+	if !m.connected(k) {
 		return nil
 	}
+	p := m.people[k]
 	p.Session = bytes.Clone(sealed)
 	m.people[k] = p
 	return nil
@@ -69,6 +80,33 @@ func (m *Memory) Revoke(_ context.Context, account, person string, at int64) err
 	}
 	p.State, p.Since, p.Session = StateRevoked, at, nil
 	m.people[k] = p
+	delete(m.peers, k)
+	return nil
+}
+
+// Peers implements Store.
+func (m *Memory) Peers(_ context.Context, account, person string) ([]byte, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := [2]string{account, person}
+	if !m.connected(k) {
+		return nil, nil
+	}
+	return bytes.Clone(m.peers[k]), nil
+}
+
+// SetPeers implements Store.
+func (m *Memory) SetPeers(_ context.Context, account, person string, sealed []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := [2]string{account, person}
+	switch {
+	case !m.connected(k):
+	case len(sealed) == 0:
+		delete(m.peers, k)
+	default:
+		m.peers[k] = bytes.Clone(sealed)
+	}
 	return nil
 }
 
@@ -76,7 +114,9 @@ func (m *Memory) Revoke(_ context.Context, account, person string, at int64) err
 func (m *Memory) Delete(_ context.Context, account, person string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.people, [2]string{account, person})
+	k := [2]string{account, person}
+	delete(m.people, k)
+	delete(m.peers, k)
 	return nil
 }
 
@@ -101,6 +141,7 @@ func (m *Memory) DeleteAccount(_ context.Context, account string) error {
 	for k := range m.people {
 		if k[0] == account {
 			delete(m.people, k)
+			delete(m.peers, k)
 		}
 	}
 	return nil
@@ -117,6 +158,9 @@ func (m *Memory) Dump() [][]byte {
 	for k, p := range m.people {
 		out = append(out, []byte(k[0]), []byte(k[1]), []byte(p.Account), []byte(p.Person), []byte(p.State),
 			bytes.Clone(p.Key), bytes.Clone(p.Session), bytes.Clone(p.Self))
+	}
+	for k, b := range m.peers {
+		out = append(out, []byte(k[0]), []byte(k[1]), bytes.Clone(b))
 	}
 	return out
 }

@@ -35,7 +35,12 @@ type record struct {
 	Self    []byte `bson:"self,omitempty"`
 	State   string `bson:"state"`
 	Since   int64  `bson:"since"`
+	// Peers is the sealed peer cache; Get leaves it out (Peers reads it).
+	Peers []byte `bson:"peers,omitempty"`
 }
+
+// withoutPeers is the projection of a record without its peer cache.
+var withoutPeers = bson.M{"peers": 0}
 
 func docID(account, person string) string { return account + "/" + person }
 
@@ -70,7 +75,8 @@ func (m *Mongo) Drop(ctx context.Context) error { return m.db.Drop(ctx) }
 // Get implements Store.
 func (m *Mongo) Get(ctx context.Context, account, person string) (Person, error) {
 	var r record
-	err := m.c().FindOne(ctx, bson.M{"_id": docID(account, person)}).Decode(&r)
+	err := m.c().FindOne(ctx, bson.M{"_id": docID(account, person)},
+		options.FindOne().SetProjection(withoutPeers)).Decode(&r)
 	if errors.Is(err, mongo.ErrNoDocuments) {
 		return Person{}, ErrNotFound
 	}
@@ -107,9 +113,38 @@ func (m *Mongo) SetSession(ctx context.Context, account, person string, sealed [
 // Revoke implements Store.
 func (m *Mongo) Revoke(ctx context.Context, account, person string, at int64) error {
 	_, err := m.c().UpdateOne(ctx, bson.M{"_id": docID(account, person)},
-		bson.M{"$set": bson.M{"state": StateRevoked, "since": at}, "$unset": bson.M{"session": ""}})
+		bson.M{"$set": bson.M{"state": StateRevoked, "since": at}, "$unset": bson.M{"session": "", "peers": ""}})
 	if err != nil {
 		return fmt.Errorf("store: marking a session ended: %w", err)
+	}
+	return nil
+}
+
+// Peers implements Store.
+func (m *Mongo) Peers(ctx context.Context, account, person string) ([]byte, error) {
+	var r struct {
+		Peers []byte `bson:"peers"`
+	}
+	err := m.c().FindOne(ctx, bson.M{"_id": docID(account, person), "state": StateConnected},
+		options.FindOne().SetProjection(bson.M{"peers": 1})).Decode(&r)
+	switch {
+	case errors.Is(err, mongo.ErrNoDocuments):
+		return nil, nil
+	case err != nil:
+		return nil, fmt.Errorf("store: reading a peer cache: %w", err)
+	}
+	return r.Peers, nil
+}
+
+// SetPeers implements Store.
+func (m *Mongo) SetPeers(ctx context.Context, account, person string, sealed []byte) error {
+	update := bson.M{"$set": bson.M{"peers": sealed}}
+	if len(sealed) == 0 {
+		update = bson.M{"$unset": bson.M{"peers": ""}}
+	}
+	_, err := m.c().UpdateOne(ctx, bson.M{"_id": docID(account, person), "state": StateConnected}, update)
+	if err != nil {
+		return fmt.Errorf("store: writing a peer cache: %w", err)
 	}
 	return nil
 }
