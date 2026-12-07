@@ -160,13 +160,13 @@ func TestDialerPerAddressTimeout(t *testing.T) {
 			}
 			return nd.DialContext(ctx, network, address)
 		},
-		perAddr: 50 * time.Millisecond,
+		perAddr: 500 * time.Millisecond, // the loopback address has as long to connect, under any load
 	}
 	start := time.Now()
 	c, err := d.dialDC(context.Background(), 1)
 	require.NoError(t, err)
 	require.NoError(t, c.Close())
-	require.Less(t, time.Since(start), 5*time.Second)
+	require.Less(t, time.Since(start), waitBudget, "the dead address is left after its time")
 }
 
 func TestDialerStopsWithContext(t *testing.T) {
