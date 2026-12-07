@@ -2,7 +2,10 @@ package core_test
 
 import (
 	"testing"
+	"time"
 
+	"github.com/devXpro/family-hub/pkg/contract"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/devXpro/telegram/internal/core"
@@ -165,4 +168,41 @@ func TestStatus(t *testing.T) {
 
 	other := h.svc.Status(h.ctx(), core.Caller{Acc: acc, Sub: "per_other"})
 	require.False(t, other.Configured, "each person sees their own connection")
+}
+
+// TestDeletePersonRacesThePhoneStep (SR-tglite L4): the hub deletes a person while that person's own phone step is
+// in flight. Whichever runs first, nothing of the person outlives the deletion: no pending login, no running client
+// that the module no longer reaches (Close stops every client it knows; one left open is an orphan).
+func TestDeletePersonRacesThePhoneStep(t *testing.T) {
+	for i := range 3 {
+		h := newHarness(t)
+		a := h.fake.AddAccount(phone, "Anna", "Test", "")
+		h.connect(a, "")
+		// The deletion holds the person's setup lock while Telegram answers its log out: the phone step comes then
+		// and waits for the lock with the record it took.
+		h.fake.Delay("auth.logOut", 300*time.Millisecond)
+		deleted := make(chan error, 1)
+		go func() { deleted <- h.svc.DeletePerson(h.ctx(), acc, sub) }()
+		require.Eventually(t, func() bool { return h.fake.Called("auth.logOut") == 1 }, 20*time.Second,
+			time.Millisecond, "run %d: the deletion logs out", i)
+		put := make(chan contract.SetupState, 1)
+		go func() {
+			st, err := h.svc.Put(h.ctx(), h.c, map[string]string{core.FieldPhone: phone})
+			assert.NoError(t, err)
+			put <- st
+		}()
+		require.NoError(t, <-deleted)
+		st := <-put
+		_, err := h.st.Get(h.ctx(), acc, sub)
+		require.ErrorIs(t, err, store.ErrNotFound, "run %d", i)
+		// The invariant, whatever the scheduler did: every client still running is one the module reaches.
+		h.svc.Close()
+		require.Zero(t, h.dial.Open(), "run %d: a client outlived the deletion, out of the module's reach", i)
+		if st.Error == core.ErrLoginExpired { // the usual order: the phone step took the record before the deletion
+			require.Equal(t, core.StepPhone, st.Step, "run %d", i)
+			require.Equal(t, 1, h.fake.Called("auth.sendCode"), "run %d: only the connect's code", i)
+		} else {
+			t.Logf("run %d: the phone step came after the deletion (%s, %q): a new record", i, st.Step, st.Error)
+		}
+	}
 }

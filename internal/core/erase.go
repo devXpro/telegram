@@ -83,9 +83,18 @@ func (s *Service) DeletePerson(ctx context.Context, account, person string) erro
 		return err
 	}
 	s.mu.Lock()
-	delete(s.people, c)
+	if s.people[c] == p { // another deletion may have dropped it already
+		delete(s.people, c)
+	}
 	s.mu.Unlock()
 	return nil
+}
+
+// current reports whether p is still c's record: false once the hub deleted the person (DeletePerson).
+func (s *Service) current(c Caller, p *person) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.people[c] == p
 }
 
 // DeleteAccount erases every person of an account (DELETE /hub/v1/account): the module was switched off for the

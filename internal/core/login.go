@@ -141,9 +141,18 @@ func (s *Service) Put(ctx context.Context, c Caller, values map[string]string) (
 	if pw := given[FieldPassword]; pw != "" && !sealed.Valid(pw) {
 		return contract.SetupState{}, ErrInvalid // never a password in clear
 	}
-	p := s.person(c)
+	return s.setupStep(ctx, c, s.person(c), values, given)
+}
+
+// setupStep runs a setup step on p, the record of c that the request took. The hub may delete the person while the
+// request waits for p.setup (DeletePerson): p is then no longer c's record, and nothing starts on it (a login on it
+// would hold a client and the phone number that no sweep ever reaches).
+func (s *Service) setupStep(ctx context.Context, c Caller, p *person, values, given map[string]string) (contract.SetupState, error) {
 	p.setup.Lock()
 	defer p.setup.Unlock()
+	if !s.current(c, p) {
+		return s.state(ctx, c, p, ErrLoginExpired)
+	}
 	switch {
 	case len(values) == len(setupFields) && len(given) == 0:
 		if err := s.erase(ctx, c, p); err != nil {
