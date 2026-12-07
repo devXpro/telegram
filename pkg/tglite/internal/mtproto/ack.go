@@ -21,7 +21,7 @@ func (c *Conn) ackLoop(ctx context.Context) error {
 	send := func() {
 		defer func() { buf = buf[:0] }()
 		if c.currentSessionID() != bufSession {
-			logger.Debug(ctx, "Session changed, dropping pending acks", log.Any("msg_ids", buf))
+			logger.Debug(ctx, "Session changed, dropping pending acks", log.Int("count", len(buf))) // tglite: no log.Any, see UPSTREAM.md
 			return
 		}
 
@@ -35,12 +35,12 @@ func (c *Conn) ackLoop(ctx context.Context) error {
 			}
 			// A failing ack write is a strong signal that the outgoing half of
 			// the connection is broken while the read loop still works.
-			c.log.Error(ctx, "Failed to ACK", log.Error(err), log.Any("msg_ids", buf))
+			c.log.Error(ctx, "Failed to ACK", log.Error(err), log.Int("count", len(buf))) // tglite: no log.Any, see UPSTREAM.md
 			return
 		}
 
 		logger.Debug(ctx, "Ack",
-			log.Any("msg_ids", buf),
+			log.Int("count", len(buf)), // tglite: no log.Any, see UPSTREAM.md
 			log.Duration("elapsed", c.clock.Now().Sub(start)),
 		)
 	}
@@ -59,7 +59,7 @@ func (c *Conn) ackLoop(ctx context.Context) error {
 		case msgID := <-c.ackSendChan:
 			if session := c.currentSessionID(); session != bufSession {
 				if len(buf) > 0 {
-					logger.Debug(ctx, "Session changed, dropping pending acks", log.Any("msg_ids", buf))
+					logger.Debug(ctx, "Session changed, dropping pending acks", log.Int("count", len(buf))) // tglite: no log.Any, see UPSTREAM.md
 				}
 				buf = buf[:0]
 				bufSession = session

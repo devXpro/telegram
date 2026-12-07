@@ -129,7 +129,8 @@ func (c *Client) invoke(ctx context.Context, req request) error {
 			}
 			retries++
 			c.retries.Add(1)
-			c.log.Debug("repeating a request", zap.Stringer("reason", v.act), zap.Int("retry", retries), errField(err))
+			c.log.Debug("repeating a request", zap.String("reason", v.act.String()), zap.Int("retry", retries),
+				errField(err))
 			if err := c.wait(ctx, c.cfg.Backoff.delay(retries, c.rand)); err != nil {
 				return err
 			}

@@ -24,7 +24,7 @@ UP="$(GOFLAGS=-mod=mod go list -m -f '{{.Dir}}' github.com/gotd/td@v0.179.0)/mtp
 diff -ru -x salts -x LICENSE-gotd -x UPSTREAM.md "$UP" pkg/tglite/internal/mtproto
 ```
 
-Expected: the 6 "Only in" files below, and hunks in 4 production files and 3 test files, all listed here. Nothing
+Expected: the 6 "Only in" files below, and hunks in 6 production files and 3 test files, all listed here. Nothing
 else may differ.
 
 ## Files not copied
@@ -39,7 +39,7 @@ else may differ.
 | `msg_seq_test.go` | `TestMsgSeq` (seqno of concurrent invokes): uses `tg.Config` as request and response. Covered in `pkg/tglite` by concurrent invokes over a real connection to the loopback test server. |
 | `salts/` | Not a file of this package: `github.com/gotd/td/mtproto/salts` is imported from upstream. |
 
-## Patched production code (4 files, 11 hunks)
+## Patched production code (6 files, 16 hunks)
 
 | # | File | Change | Why |
 |---|---|---|---|
@@ -54,6 +54,8 @@ else may differ.
 | 9 | `connect.go` | `runExchange`: the `ExchangeModeTemporary` → `WithTempMode` branch removed. Its `mode` and `expiresIn` parameters stay, unused. | The only remaining caller, `createAuthKey`, passes `ExchangeModePermanent, 0`; keeping the signature keeps the diff small. |
 | 10 | `connect.go` | `createPermAuthKey`, `createTempAuthKey` removed. | PFS key exchanges. |
 | 11 | `pfs.go` | `tempKeyRenewalLoop` removed, with its now unused imports (`context`, `time`, `log`). | PFS key renewal. `ErrPFSReconnectRequired` and `ErrPFSDropKeysRequired` stay: inert code below still names them. |
+| 12-15 | `ack.go` | `log.Any("msg_ids", buf)` → `log.Int("count", len(buf))` in four log lines (two "Session changed, dropping pending acks" at Debug, "Failed to ACK" at Error, "Ack" at Debug). Marked `// tglite: no log.Any`. | The repository's log guard (`internal/logx`, `TestNoDumpsOfValues`) bans `log.Any` in every Go file outside `vendor/`. The ids carry no secret, but the count says as much for a log. |
+| 16 | `handle_ack.go` | `log.Any("msg_ids", ack.MsgIDs)` → `log.Int("count", len(ack.MsgIDs))` ("Received ack", Debug). Same marker. | Same. |
 
 ## Patched tests (3 files)
 

@@ -12,12 +12,11 @@ import (
 	"sync"
 
 	"github.com/gotd/td/crypto"
-	"go.uber.org/zap/zapcore"
 )
 
 // Session is one person's MTProto state: the home DC (where the account lives), the logged-in user, and an auth key
-// per DC. It holds secrets: the store keeps it encrypted, and its String, GoString and zap forms show no key, key id
-// or salt. Its JSON form is complete, for the store.
+// per DC. It holds secrets: the store keeps it encrypted, and its String and GoString forms (fmt's %v, %+v, %#v) show
+// no key, key id or salt. Its JSON form is complete, for the store.
 type Session struct {
 	// HomeDC is the DC of the account; requests go there unless they name another DC.
 	HomeDC int `json:"home_dc"`
@@ -136,18 +135,6 @@ func (s Session) String() string {
 // GoString is String: %#v shows no secrets either.
 func (s Session) GoString() string { return s.String() }
 
-// MarshalLogObject logs the shape of the session, never its secrets.
-func (s Session) MarshalLogObject(enc zapcore.ObjectEncoder) error {
-	enc.AddInt("home_dc", s.HomeDC)
-	enc.AddBool("logged_in", s.UserID != 0)
-	return enc.AddArray("dcs", zapcore.ArrayMarshalerFunc(func(arr zapcore.ArrayEncoder) error {
-		for _, dc := range s.dcList() {
-			arr.AppendInt(dc)
-		}
-		return nil
-	}))
-}
-
 // String shows whether there is a key, never the key, its id or the salt.
 func (a DCAuth) String() string {
 	return fmt.Sprintf("tglite.DCAuth{key: %t, imported: %t}", len(a.Key) == keySize, a.Imported)
@@ -155,13 +142,6 @@ func (a DCAuth) String() string {
 
 // GoString is String.
 func (a DCAuth) GoString() string { return a.String() }
-
-// MarshalLogObject logs whether there is a key, never the key, its id or the salt.
-func (a DCAuth) MarshalLogObject(enc zapcore.ObjectEncoder) error {
-	enc.AddBool("key", len(a.Key) == keySize)
-	enc.AddBool("imported", a.Imported)
-	return nil
-}
 
 // MemoryStore is a SessionStore in memory: for tests, and for a login that is not finished yet. The zero value is
 // an empty store.

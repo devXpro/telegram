@@ -61,7 +61,7 @@ func TestGotdLogRedacts(t *testing.T) {
 		log.Duration("elapsed", 1250*time.Millisecond),
 		log.Bool("sent", true),
 		log.String("nonce", "aabbccddeeff00112233445566778899"),
-		log.Any("pq", 17),
+		log.Int64("pq", 17),
 		log.Group("conn", log.Int64("old", 5), log.Int("count", 2)),
 	)
 
@@ -82,7 +82,8 @@ func TestGotdLogRedacts(t *testing.T) {
 	require.Equal(t, true, ctx1["sent"])
 	require.Equal(t, redacted, ctx1["nonce"])
 	require.Equal(t, redacted, ctx1["pq"])
-	require.Equal(t, map[string]any{"old": redacted, "count": int64(2)}, ctx1["conn"])
+	require.Equal(t, redacted, ctx1["conn.old"])
+	require.Equal(t, int64(2), ctx1["conn.count"])
 }
 
 func TestRedactText(t *testing.T) {

@@ -16,7 +16,7 @@ func (c *Conn) handleAck(b *bin.Buffer) error {
 		return errors.Wrap(err, "decode")
 	}
 
-	c.log.Debug(context.Background(), "Received ack", log.Any("msg_ids", ack.MsgIDs))
+	c.log.Debug(context.Background(), "Received ack", log.Int("count", len(ack.MsgIDs))) // tglite: no log.Any, see UPSTREAM.md
 	c.rpc.NotifyAcks(ack.MsgIDs)
 
 	return nil

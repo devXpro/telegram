@@ -76,52 +76,45 @@ func (g gotdLog) Named(name string) log.Logger { return gotdLog{l: g.l.Named(nam
 func gotdFields(attrs []log.Attr) []zap.Field {
 	out := make([]zap.Field, 0, len(attrs))
 	for _, a := range attrs {
-		out = appendGotdField(out, a)
+		out = appendGotdField(out, "", a)
 	}
 	return out
 }
 
-func appendGotdField(out []zap.Field, a log.Attr) []zap.Field {
+// appendGotdField appends a as zap fields, its key behind prefix. A group's members stand on their own: an inline
+// group's (gotd's type_id/type_name) as they are, a named group's as "group.member". Each member's own key decides
+// whether its value shows.
+func appendGotdField(out []zap.Field, prefix string, a log.Attr) []zap.Field {
 	v := a.Value
 	if v.Kind() == log.KindGroup {
-		if a.Key == "" {
-			// An inline group (gotd's type_id/type_name): its members stand on their own.
-			for _, m := range v.Group() {
-				out = appendGotdField(out, m)
-			}
-			return out
+		if a.Key != "" {
+			prefix += a.Key + "."
 		}
-		return append(out, zap.Object(a.Key, gotdGroup(v.Group())))
+		for _, m := range v.Group() {
+			out = appendGotdField(out, prefix, m)
+		}
+		return out
 	}
+	key := prefix + a.Key
 	if !gotdKeys[a.Key] {
-		return append(out, zap.String(a.Key, redacted))
+		return append(out, zap.String(key, redacted))
 	}
 	switch v.Kind() {
 	case log.KindInt64:
-		return append(out, zap.Int64(a.Key, v.Int64()))
+		return append(out, zap.Int64(key, v.Int64()))
 	case log.KindUint64:
-		return append(out, zap.Uint64(a.Key, v.Uint64()))
+		return append(out, zap.Uint64(key, v.Uint64()))
 	case log.KindFloat64:
-		return append(out, zap.Float64(a.Key, v.Float64()))
+		return append(out, zap.Float64(key, v.Float64()))
 	case log.KindBool:
-		return append(out, zap.Bool(a.Key, v.Bool()))
+		return append(out, zap.Bool(key, v.Bool()))
 	case log.KindDuration:
-		return append(out, zap.Duration(a.Key, v.Duration()))
+		return append(out, zap.Duration(key, v.Duration()))
 	case log.KindTime:
-		return append(out, zap.Time(a.Key, v.Time()))
+		return append(out, zap.Time(key, v.Time()))
 	default: // strings, errors, anything else: as text, without long numbers
-		return append(out, zap.String(a.Key, redactText(v.String())))
+		return append(out, zap.String(key, redactText(v.String())))
 	}
-}
-
-// gotdGroup is a named group of gotd attributes, under the same rules as the others.
-type gotdGroup []log.Attr
-
-func (g gotdGroup) MarshalLogObject(enc zapcore.ObjectEncoder) error {
-	for _, f := range gotdFields(g) {
-		f.AddTo(enc)
-	}
-	return nil
 }
 
 // longNumber is a run of 16+ hex digits or 8+ decimal digits that does not follow a hex digit or a dot: the shape

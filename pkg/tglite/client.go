@@ -317,7 +317,8 @@ func (c *Client) Run(ctx context.Context, f func(ctx context.Context) error) err
 	go c.closeIdleLoop(rs, tick)
 	go c.saveLoop(rs)
 	c.run.Store(rs)
-	c.log.Debug("run", zap.Object("session", sess))
+	c.log.Debug("run", zap.Int("home_dc", sess.HomeDC), zap.Bool("logged_in", sess.UserID != 0),
+		zap.Ints("dcs", sess.dcList()))
 
 	err = f(ctx)
 
