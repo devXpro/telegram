@@ -12,7 +12,6 @@ import (
 
 	"github.com/gotd/td/crypto"
 	"github.com/gotd/td/proto"
-	"github.com/gotd/td/testutil"
 
 	"github.com/devXpro/telegram/pkg/tglite"
 	"github.com/devXpro/telegram/pkg/tl"
@@ -230,7 +229,7 @@ type Telegram struct {
 // New returns an empty fake.
 func New() *Telegram {
 	return &Telegram{
-		rsa:      testutil.RSAPrivateKey(),
+		rsa:      serverKey(),
 		cipher:   crypto.NewServerCipher(rand.Reader),
 		msgID:    proto.NewMessageIDGen(time.Now),
 		now:      time.Now,
@@ -499,3 +498,12 @@ func (t *Telegram) delayOf(method string) time.Duration {
 	t.delays[method] = ds[1:]
 	return ds[0]
 }
+
+// serverKey is the fake's RSA key for the key exchange: made once per process, never stored.
+var serverKey = sync.OnceValue(func() *rsa.PrivateKey {
+	k, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		panic(err)
+	}
+	return k
+})

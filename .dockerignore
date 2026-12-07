@@ -2,3 +2,5 @@
 bin
 *.test
 coverage.out
+# The nested module of heavy tests (gotd's tg): never part of the image.
+heavy
