@@ -215,6 +215,9 @@ func (s *Schema) Type(expr string) (*Type, error) {
 	case KindFlags, KindTrue, KindCall, KindTypeVar:
 		return nil, fmt.Errorf("tl: type %q: not a value type", expr)
 	}
+	if err := checkElems(t); err != nil {
+		return nil, fmt.Errorf("tl: type %q: %w", expr, err)
+	}
 	return t, nil
 }
 

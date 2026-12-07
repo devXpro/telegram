@@ -188,6 +188,9 @@ func TestParseErrors(t *testing.T) {
 		{"#1 = A;", "expected a declaration"},
 		{"a#1 x:!X = A;", "not a type variable"},
 		{"true#3fedd339 x:int = True;", "cannot be redefined"},
+		{"e#1 = E; z#2 v:vector<e> = Z;", "take no bytes"},
+		{"e#1 = E; z#2 v:Vector<Vector<%E>> = Z;", "take no bytes"},
+		{"e#1 = E; ---functions--- f#2 = Vector<e>;", "take no bytes"},
 	} {
 		_, err := Parse([]byte(tc.src))
 		require.Error(t, err, tc.src)

@@ -69,10 +69,20 @@ func build(decls []*rawDecl) (*Schema, error) {
 		c.Result = t
 	}
 
-	// Pass 3: sizes of bare constructors (and bare cycles), implicit ids, the id maps.
+	// Pass 3: sizes of bare constructors (and bare cycles), vector elements, implicit ids, the id maps.
 	for _, c := range s.constructors {
 		if _, err := s.bareMin(c, 0); err != nil {
 			return nil, err
+		}
+	}
+	for _, c := range combs {
+		for _, p := range c.Params {
+			if err := checkElems(p.Type); err != nil {
+				return nil, fmt.Errorf("tl: line %d: %s.%s: %w", c.line, c.Name, p.Name, err)
+			}
+		}
+		if err := checkElems(c.Result); err != nil {
+			return nil, fmt.Errorf("tl: line %d: %s: result: %w", c.line, c.Name, err)
 		}
 	}
 	for i, d := range decls {
@@ -292,6 +302,17 @@ func (r *resolver) vectorOf(elem *Type, boxed bool) *Type {
 }
 
 var errBareCycle = errors.New("bare type cycle")
+
+// checkElems rejects vectors whose elements can take no bytes on the wire (bare constructors without unconditional
+// params): their count could not be checked against the input, so a few bytes could ask for a million values.
+func checkElems(t *Type) error {
+	for ; t.kind == KindVector || t.kind == KindBareVector; t = t.elem {
+		if t.elem.min == 0 {
+			return fmt.Errorf("%s: elements that take no bytes are not supported", t)
+		}
+	}
+	return nil
+}
 
 // bareMin computes the minimal size of a constructor's bare form: the sum of its unconditional params' sizes.
 func (s *Schema) bareMin(c *Combinator, depth int) (int, error) {
