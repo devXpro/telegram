@@ -8,7 +8,8 @@ import (
 
 // Characters a person cannot see in a draft. The draft shows the text exactly as it goes out, so what is invisible
 // there would go out unseen: Unicode tag characters are refused outright (they have no use in a chat but to hide
-// text), and every other invisible or direction-changing character is shown escaped, with a warning line.
+// text), and every other invisible or direction-changing character is shown escaped, with a warning line. The send
+// takes the text back as the draft shows it (escaped), so the client's approval dialog shows the escapes too.
 
 // tagChar reports a Unicode tag character, U+E0000..U+E007F: invisible in every common client.
 func tagChar(r rune) bool { return r >= 0xE0000 && r <= 0xE007F }
@@ -68,12 +69,17 @@ func hidden(s string) (n int, points []string) {
 	return n, points
 }
 
-// reveal shows every character of s the person does not see as its code point in brackets, ⟦U+200B⟧.
+// escapeOpen opens an escape in a draft; a literal one is escaped too, so every ⟦ a draft shows starts an escape.
+const escapeOpen = '⟦'
+
+// reveal shows every character of s the person does not see as its code point in brackets, ⟦U+200B⟧, and a literal
+// ⟦ as ⟦U+27E6⟧: no two texts are shown alike, so the shown text stands for exactly one text that goes out (the
+// send's arguments carry it).
 func reveal(s string) string {
 	rs := []rune(s)
 	var b strings.Builder
 	for i, r := range rs {
-		if hiddenAt(rs, i) {
+		if r == escapeOpen || hiddenAt(rs, i) {
 			b.WriteString("⟦" + codePoint(r) + "⟧")
 			continue
 		}

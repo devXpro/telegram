@@ -29,7 +29,7 @@ func TestSRMediaRefSwappedAfterTheYes(t *testing.T) {
 	// The sender edits message #id: it now carries another file (the fake's message points at the same *File).
 	*harmless = *other
 
-	_, err := w.svc.Send(w.ctx(), w.c, draftID(t, draft))
+	_, err := w.svc.Send(w.ctx(), w.c, confirm(t, draft))
 	sent := w.fake.Sent()
 	if err == nil && len(sent) == 1 {
 		t.Fatalf("the draft showed a 12-byte photo; the send went out with %s %d (%q): media the person never saw",

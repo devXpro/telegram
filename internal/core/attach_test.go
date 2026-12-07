@@ -25,14 +25,14 @@ func (w *world) prepare(chat, text string, a *core.Attach) string {
 
 func (w *world) send(draft string) string {
 	w.t.Helper()
-	out, err := w.svc.Send(w.ctx(), w.c, draftID(w.t, draft))
+	out, err := w.svc.Send(w.ctx(), w.c, confirm(w.t, draft))
 	require.NoError(w.t, err)
 	return out
 }
 
 func sha(b []byte) string {
 	s := sha256.Sum256(b)
-	return hex.EncodeToString(s[:8])
+	return "sha256:" + hex.EncodeToString(s[:16])
 }
 
 func TestAttachURLs(t *testing.T) {
@@ -67,7 +67,7 @@ func TestAttachInlineFile(t *testing.T) {
 	draft := w.prepare(w.bobRef, "the menu", &core.Attach{File: &core.InlineFile{Name: "menu.pdf",
 		Base64: base64.StdEncoding.EncodeToString(data)}})
 	require.Contains(t, draft, `Attachment: the file "menu.pdf" (application/pdf, `+strconv.Itoa(len(data))+
-		` bytes, SHA-256 `+sha(data)+`…)`)
+		` bytes, `+sha(data)+`)`)
 	require.Zero(t, w.fake.Called("upload.saveFilePart"), "nothing goes up before the yes")
 	w.send(draft)
 	sent := w.fake.Sent()
@@ -87,14 +87,14 @@ func TestAttachInlinePhotoAndTextFile(t *testing.T) {
 	draft := w.prepare(w.bobRef, "", &core.Attach{File: &core.InlineFile{Name: "chart.png", Photo: true,
 		Base64: base64.StdEncoding.EncodeToString(png)}})
 	require.Contains(t, draft, `Attachment: the photo "chart.png" (image/png, `)
-	require.Contains(t, draft, "…), sent as a photo\n")
+	require.Contains(t, draft, sha(png)+"), sent as a photo\n")
 	w.send(draft)
 
 	text := "date,amount\n2026-12-01,10\n"
 	draft = w.prepare(w.bobRef, "", &core.Attach{TextFile: &core.TextFile{Name: "spend.csv", Text: text,
 		MIME: "text/csv"}})
-	require.Contains(t, draft, `Attachment: the text file "spend.csv" (text/csv, `+strconv.Itoa(len(text))+` bytes, SHA-256 `+
-		sha([]byte(text))+`…)`)
+	require.Contains(t, draft, `Attachment: the text file "spend.csv" (text/csv, `+strconv.Itoa(len(text))+` bytes, `+
+		sha([]byte(text))+`)`)
 	w.send(draft)
 
 	sent := w.fake.Sent()
@@ -126,7 +126,8 @@ func TestAttachMediaRef(t *testing.T) {
 
 	draft := w.prepare(w.famRef, "from Bob", &core.Attach{MediaRef: ref})
 	require.Contains(t, draft, "Attachment: the photo (12 bytes) of message #"+strconv.Itoa(id)+
-		" in Bob Builder ("+w.bobRef+"), sent again as a new message\n")
+		" in Bob Builder ("+w.bobRef+"), sent again as a new message (photo "+
+		strconv.FormatInt(photo.ID, 10)+")\n")
 	w.fake.ExpireFileReferences() // the module fetches the message again at the send
 	w.send(draft)
 	sent := w.fake.Sent()
@@ -161,11 +162,11 @@ func TestAttachProtectedMedia(t *testing.T) {
 	id = w.fake.Say(w.a, open.Peer(), w.bob, "", tglitetest.WithFile(photo))
 	draft := w.prepare(w.bobRef, "", &core.Attach{MediaRef: open.Ref() + "/" + strconv.Itoa(id)})
 	w.fake.SetNoForwards(open, true)
-	_, err = w.svc.Send(w.ctx(), w.c, draftID(t, draft))
+	_, err = w.svc.Send(w.ctx(), w.c, confirm(t, draft))
 	require.Equal(t, "protected", refusal(t, err))
 	require.Empty(t, w.fake.Sent())
 	require.Zero(t, w.fake.Called("messages.sendMedia"))
-	_, err = w.svc.Send(w.ctx(), w.c, draftID(t, draft))
+	_, err = w.svc.Send(w.ctx(), w.c, confirm(t, draft))
 	require.Equal(t, "no_draft", refusal(t, err), "the refused draft is dropped")
 }
 
@@ -225,7 +226,7 @@ func TestFileDraftsAreBounded(t *testing.T) {
 			Name: "f" + strconv.Itoa(i) + ".txt", Text: "synthetic"}}))
 		w.clk.Advance(1)
 	}
-	_, err := w.svc.Send(w.ctx(), w.c, draftID(t, drafts[0]))
+	_, err := w.svc.Send(w.ctx(), w.c, confirm(t, drafts[0]))
 	require.Equal(t, "no_draft", refusal(t, err))
 	for _, d := range drafts[1:] {
 		w.send(d)
@@ -247,10 +248,10 @@ func TestMediaRefPinsTheFile(t *testing.T) {
 	draft := w.prepare(w.famRef, "", &core.Attach{MediaRef: ref})
 	saved := *photo
 	*photo = *other
-	_, err := w.svc.Send(w.ctx(), w.c, draftID(t, draft))
+	_, err := w.svc.Send(w.ctx(), w.c, confirm(t, draft))
 	require.Equal(t, "changed", refusal(t, err))
 	require.Contains(t, err.Error(), "The message's media changed since the draft")
-	_, err = w.svc.Send(w.ctx(), w.c, draftID(t, draft))
+	_, err = w.svc.Send(w.ctx(), w.c, confirm(t, draft))
 	require.Equal(t, "no_draft", refusal(t, err), "the refused draft is dropped")
 	require.Zero(t, w.fake.Called("messages.sendMedia"))
 
@@ -259,7 +260,7 @@ func TestMediaRefPinsTheFile(t *testing.T) {
 	draft = w.prepare(w.famRef, "", &core.Attach{MediaRef: ref})
 	w.fake.Fail("messages.sendMedia", tgerr.New(400, "FILE_REFERENCE_EXPIRED"))
 	w.fake.Before("messages.sendMedia", func() { *photo = *other })
-	_, err = w.svc.Send(w.ctx(), w.c, draftID(t, draft))
+	_, err = w.svc.Send(w.ctx(), w.c, confirm(t, draft))
 	require.Equal(t, "changed", refusal(t, err))
 	require.Equal(t, 1, w.fake.Called("messages.sendMedia"), "the retry never goes out")
 

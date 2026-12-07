@@ -34,7 +34,7 @@ func TestSendsArePacedPerChat(t *testing.T) {
 		out, err := w.svc.Prepare(w.ctx(), w.c, core.Draft{Chat: ref, Text: text})
 		require.NoError(t, err)
 		begin := time.Now()
-		_, err = w.svc.Send(w.ctx(), w.c, draftID(t, out))
+		_, err = w.svc.Send(w.ctx(), w.c, confirm(t, out))
 		require.NoError(t, err)
 		return time.Since(begin)
 	}

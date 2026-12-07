@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -297,41 +298,105 @@ func (p *person) keepDraft(d *draft) {
 	p.drafts[d.id] = d
 }
 
-// draftText shows the person a draft: the recipient, the text and the attachment, exactly as they go out.
+// Confirm is what telegram_send_prepared takes: a draft id and, copied verbatim from the draft's answer, what the
+// person says yes to. The client's approval dialog of that call shows them; the send refuses unless they are the
+// draft's. Its JSON form is the send's arguments as the draft's answer gives them.
+type Confirm struct {
+	Draft string `json:"draft"`
+	// Chat is the recipient's ref, To their name as the draft shows it.
+	Chat string `json:"chat"`
+	To   string `json:"to"`
+	// Text is the text or caption as the draft shows it: an invisible character as ⟦U+…⟧, a literal ⟦ as ⟦U+27E6⟧.
+	Text string `json:"text"`
+	// Attachment is the attachment's identity (attachment.identity), "" for none.
+	Attachment string `json:"attachment,omitempty"`
+}
+
+// confirm is the Confirm that sends d.
+func (d *draft) confirm() Confirm {
+	return Confirm{Draft: d.id, Chat: d.chat.ref, To: reveal(d.chat.title), Text: reveal(d.text),
+		Attachment: d.att.identity()}
+}
+
+// sendArgs is d's Confirm as one line of JSON, the arguments of telegram_send_prepared.
+func (d *draft) sendArgs() string {
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(d.confirm()) // strings only: it cannot fail
+	return b.String()
+}
+
+// mismatch refuses a send whose arguments are not d's: the person said yes to what the call shows, so that is what
+// must go out. Nil when they all match.
+func (d *draft) mismatch(in Confirm) error {
+	want := d.confirm()
+	var bad []string
+	for _, f := range []struct {
+		name      string
+		got, want string
+	}{{"chat", in.Chat, want.Chat}, {"to", in.To, want.To}, {"text", in.Text, want.Text},
+		{"attachment", in.Attachment, want.Attachment}} {
+		if f.got != f.want {
+			bad = append(bad, f.name)
+		}
+	}
+	if len(bad) == 0 {
+		return nil
+	}
+	verb := "is"
+	if len(bad) > 1 {
+		verb = "are"
+	}
+	words := fmt.Sprintf("Refused (mismatch): the %s of this call %s not draft %s's, so nothing was sent; the "+
+		"draft stays. Copy chat, to, text and attachment verbatim from the send arguments at the end of the draft's "+
+		"answer, and send only what the person said yes to.", strings.Join(bad, ", "), verb, d.id)
+	if in.Text != want.Text && in.Text == d.text {
+		words += " The text was given with its raw characters: give it as the draft shows it, with its ⟦U+…⟧ escapes."
+	}
+	return &Error{Code: "mismatch", Words: words}
+}
+
+// draftText shows the person a draft: the recipient, the text and the attachment, exactly as they go out, and the
+// send's arguments that carry them.
 func (s *Service) draftText(d *draft) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Draft %s, not sent.\nTo: %s (%s, %s)\n", d.id, d.chat.title, d.chat.kind, d.chat.ref)
+	fmt.Fprintf(&b, "Draft %s, not sent.\nTo: %s (%s, %s)\n", d.id, reveal(d.chat.title), d.chat.kind, d.chat.ref)
+	b.WriteString(hiddenWarning("the recipient's name", d.chat.title))
 	if d.replyTo > 0 {
 		fmt.Fprintf(&b, "As a reply to message #%d\n", d.replyTo)
 	}
 	if d.noPreview {
 		b.WriteString("Link preview: off\n")
 	}
+	what := "recipient and text"
 	if d.att != nil {
+		what = "recipient, text and attachment"
 		b.WriteString("Attachment: " + d.att.describe() + "\n")
 		b.WriteString(d.att.warnings())
+		b.WriteString(d.att.content())
 		if d.text == "" {
 			b.WriteString("Text: none, the attachment goes without a caption\n\n")
 		} else {
 			b.WriteString(hiddenWarning("the caption", d.text))
 			b.WriteString("Text (the caption):\n" + reveal(d.text) + "\n\n")
 		}
-		fmt.Fprintf(&b, "Show the person this recipient, text and attachment exactly, and call "+
-			"telegram_send_prepared with draft %s only after they say yes. The draft expires in %d minutes.", d.id,
-			int(s.cfg.DraftTTL.Minutes()))
-		return b.String()
+	} else {
+		b.WriteString(hiddenWarning("the text", d.text))
+		b.WriteString("Text:\n" + reveal(d.text) + "\n\n")
 	}
-	b.WriteString(hiddenWarning("the text", d.text))
-	b.WriteString("Text:\n" + reveal(d.text) + "\n\n")
-	fmt.Fprintf(&b, "Show the person this recipient and text exactly, and call telegram_send_prepared with draft "+
-		"%s only after they say yes. The draft expires in %d minutes.", d.id, int(s.cfg.DraftTTL.Minutes()))
-	return b.String()
+	fmt.Fprintf(&b, "Show the person this %s exactly. Only after their yes, call telegram_send_prepared with these "+
+		"arguments, copied verbatim (the text as shown here, with its ⟦U+…⟧ escapes); the draft expires in %d "+
+		"minutes:\n%s", what, int(s.cfg.DraftTTL.Minutes()), d.sendArgs())
+	return strings.TrimSuffix(b.String(), "\n")
 }
 
-// takeDraft finds the person's draft id; a draft lives DraftTTL.
-func (s *Service) takeDraft(p *person, id string) (*draft, error) {
+// takeDraft finds the person's draft in.Draft and checks that the send's arguments are its own; a draft lives
+// DraftTTL. A mismatch leaves the draft as it is and counts no send.
+func (s *Service) takeDraft(p *person, in Confirm) (*draft, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	id := in.Draft
 	d := p.drafts[id]
 	if d != nil && s.now().Sub(d.made) >= s.cfg.DraftTTL {
 		delete(p.drafts, id)
@@ -340,6 +405,9 @@ func (s *Service) takeDraft(p *person, id string) (*draft, error) {
 	if d == nil {
 		return nil, &Error{Code: "no_draft", Words: fmt.Sprintf("There is no draft %s: drafts live %d minutes and "+
 			"are sent once. Prepare the message again with telegram_prepare_message.", id, int(s.cfg.DraftTTL.Minutes()))}
+	}
+	if err := d.mismatch(in); err != nil {
+		return nil, err
 	}
 	now := s.now()
 	p.sends = recent(p.sends, now)
@@ -359,8 +427,10 @@ func (p *person) dropDraft(id string) {
 	p.mu.Unlock()
 }
 
-// Send sends a draft the person said yes to: its text, its attachment, once (its random id).
-func (s *Service) Send(ctx context.Context, c Caller, id string) (string, error) {
+// Send sends a draft the person said yes to: its text, its attachment, once (its random id); only when the call's
+// recipient, text and attachment are the draft's (in).
+func (s *Service) Send(ctx context.Context, c Caller, in Confirm) (string, error) {
+	id := in.Draft
 	timeout := callTimeout
 	if p := s.peek(c); p != nil {
 		p.mu.Lock()
@@ -370,7 +440,7 @@ func (s *Service) Send(ctx context.Context, c Caller, id string) (string, error)
 		p.mu.Unlock()
 	}
 	return run(ctx, s, c, timeout, func(ctx context.Context, p *person, l *live) (string, error) {
-		d, err := s.takeDraft(p, id)
+		d, err := s.takeDraft(p, in)
 		if err != nil {
 			return "", err
 		}

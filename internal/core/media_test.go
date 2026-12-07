@@ -264,7 +264,7 @@ func TestPrivateChatProtected(t *testing.T) {
 		draft := w.prepare(w.famRef, "", &core.Attach{MediaRef: w.ref(w.pdfMsg)})
 		w.fake.SetPrivateNoForwards(w.a, w.bob, side.my, side.peer)
 		w.clk.Advance(time.Minute)
-		_, err = w.svc.Send(w.ctx(), w.c, draftID(t, draft))
+		_, err = w.svc.Send(w.ctx(), w.c, confirm(t, draft))
 		require.Equal(t, "protected", refusal(t, err), name)
 		require.Zero(t, w.fake.Called("messages.sendMedia"), name)
 		require.Empty(t, w.fake.Sent(), name)

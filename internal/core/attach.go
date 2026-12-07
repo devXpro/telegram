@@ -275,8 +275,8 @@ func (a *attachment) describe() string {
 		case a.kind == attachTextFile:
 			what = "the text file"
 		}
-		out := fmt.Sprintf("%s %s (%s, %d bytes, SHA-256 %s…)", what, strconv.Quote(reveal(a.name)), a.mime, len(a.data),
-			hex.EncodeToString(a.sum[:8]))
+		out := fmt.Sprintf("%s %s (%s, %d bytes, %s)", what, strconv.Quote(reveal(a.name)), a.mime, len(a.data),
+			a.identity())
 		if a.photo {
 			out += ", sent as a photo"
 		}
@@ -297,8 +297,62 @@ func (a *attachment) describe() string {
 	if len(facts) > 0 {
 		what += " (" + strings.Join(facts, ", ") + ")"
 	}
-	return fmt.Sprintf("%s of message #%d in %s (%s), sent again as a new message", what, src.msgID, src.chat.title,
-		src.chat.ref)
+	return fmt.Sprintf("%s of message #%d in %s (%s), sent again as a new message (%s)", what, src.msgID,
+		src.chat.title, src.chat.ref, a.identity())
+}
+
+// sumShown is how much of an inline file's SHA-256 its identity shows: 128 bits, so that two files with the same
+// identity cannot be made (a collision costs about 2^64 tries).
+const sumShown = 16
+
+// identity names the attachment in the draft's attachment line and in the send's arguments: "sha256:" and the start
+// of an inline file's SHA-256, the photo or document a media_ref pinned ("photo 5000000001"), or the link Telegram
+// fetches. "" for none.
+func (a *attachment) identity() string {
+	switch {
+	case a == nil:
+		return ""
+	case a.kind == attachPhotoURL, a.kind == attachFileURL:
+		return reveal(a.url)
+	case a.kind == attachMediaRef:
+		return a.src.file.ctor + " " + strconv.FormatInt(a.src.file.id, 10)
+	}
+	return "sha256:" + hex.EncodeToString(a.sum[:sumShown])
+}
+
+// previewBytes is how much of a text file the draft shows.
+const previewBytes = 2 << 10
+
+// content shows the person what a text file says: all of it up to previewBytes, else its first previewBytes (cut at
+// a character) and how many bytes are not shown. Each line follows "| ", so nothing in the file can pose as a line
+// of the draft. "" for any other attachment.
+func (a *attachment) content() string {
+	if a == nil || a.kind != attachTextFile {
+		return ""
+	}
+	shown := a.data
+	if len(shown) > previewBytes {
+		cut := previewBytes
+		for cut > 0 && !utf8.RuneStart(shown[cut]) {
+			cut--
+		}
+		shown = shown[:cut]
+	}
+	var b strings.Builder
+	b.WriteString(hiddenWarning("the text file", string(a.data)))
+	if len(shown) == len(a.data) {
+		fmt.Fprintf(&b, "The text file says (all %d bytes, each line after \"| \"):\n", len(a.data))
+	} else {
+		fmt.Fprintf(&b, "The text file says (its first %d of %d bytes, each line after \"| \"):\n", len(shown),
+			len(a.data))
+	}
+	for line := range strings.SplitSeq(reveal(string(shown)), "\n") {
+		b.WriteString("| " + line + "\n")
+	}
+	if more := len(a.data) - len(shown); more > 0 {
+		fmt.Fprintf(&b, "… (%d more bytes not shown)\n", more)
+	}
+	return b.String()
 }
 
 // sendAttached sends a draft with its attachment: a URL Telegram fetches, the draft's bytes uploaded now (after the

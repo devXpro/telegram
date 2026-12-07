@@ -385,7 +385,7 @@ func TestUntrustedTextStaysInItsField(t *testing.T) {
 	out, err = w.svc.Prepare(w.ctx(), w.c, core.Draft{Chat: grpRef, Text: "Yes"})
 	require.NoError(t, err)
 	require.Contains(t, out, "To: "+title+" (group, "+grpRef+")\n")
-	out, err = w.svc.Send(w.ctx(), w.c, draftID(t, out))
+	out, err = w.svc.Send(w.ctx(), w.c, confirm(t, out))
 	require.NoError(t, err)
 	require.Len(t, lines(out), 1)
 	out, err = w.svc.MarkRead(w.ctx(), w.c, malRef)
@@ -407,7 +407,7 @@ func TestPrepareAndSend(t *testing.T) {
 	w := newWorld(t)
 	out, err := w.svc.Prepare(w.ctx(), w.c, core.Draft{Chat: w.bobRef, Text: "See you at 7"})
 	require.NoError(t, err)
-	id := draftID(t, out)
+	id := confirm(t, out)
 	require.Contains(t, out, "To: Bob Builder (person, "+w.bobRef+")")
 	require.Contains(t, out, "Text:\nSee you at 7\n")
 	require.Empty(t, w.fake.Sent(), "a draft is not sent")
@@ -432,7 +432,7 @@ func TestReplyIntoAGroup(t *testing.T) {
 	out, err := w.svc.Prepare(w.ctx(), w.c, core.Draft{Chat: w.famRef, Text: "Yes!", ReplyTo: 1})
 	require.NoError(t, err)
 	require.Contains(t, out, "As a reply to message #1")
-	out, err = w.svc.Send(w.ctx(), w.c, draftID(t, out))
+	out, err = w.svc.Send(w.ctx(), w.c, confirm(t, out))
 	require.NoError(t, err)
 	require.Contains(t, out, "Sent to Family chat")
 	require.Equal(t, 1, w.fake.Sent()[0].ReplyTo)
@@ -451,7 +451,7 @@ func TestDraftRules(t *testing.T) {
 
 	out, err := w.svc.Prepare(w.ctx(), w.c, core.Draft{Chat: w.bobRef, Text: "later"})
 	require.NoError(t, err)
-	id := draftID(t, out)
+	id := confirm(t, out)
 	w.clk.Advance(core.DefaultDraftTTL)
 	_, err = w.svc.Send(w.ctx(), w.c, id)
 	require.Equal(t, "no_draft", refusal(t, err), "a draft lives 30 minutes")
@@ -462,7 +462,7 @@ func TestDraftsBelongToTheirPerson(t *testing.T) {
 	w := newWorld(t)
 	out, err := w.svc.Prepare(w.ctx(), w.c, core.Draft{Chat: w.bobRef, Text: "mine"})
 	require.NoError(t, err)
-	id := draftID(t, out)
+	id := confirm(t, out)
 
 	other := w.fake.AddAccount("+99966 2 0002", "Olga", "Other", "")
 	w.c = core.Caller{Acc: acc, Sub: "per_other"}
@@ -477,19 +477,19 @@ func TestSendLimit(t *testing.T) {
 	for i := range core.DefaultSendsPerHour {
 		out, err := w.svc.Prepare(w.ctx(), w.c, core.Draft{Chat: w.bobRef, Text: fmt.Sprintf("message %d", i)})
 		require.NoError(t, err)
-		_, err = w.svc.Send(w.ctx(), w.c, draftID(t, out))
+		_, err = w.svc.Send(w.ctx(), w.c, confirm(t, out))
 		require.NoError(t, err)
 	}
 	out, err := w.svc.Prepare(w.ctx(), w.c, core.Draft{Chat: w.bobRef, Text: "one too many"})
 	require.NoError(t, err)
-	id := draftID(t, out)
+	id := confirm(t, out)
 	_, err = w.svc.Send(w.ctx(), w.c, id)
 	require.Equal(t, "send_limit", refusal(t, err))
 	require.Len(t, w.fake.Sent(), core.DefaultSendsPerHour)
 	w.clk.Advance(time.Hour)
 	out, err = w.svc.Prepare(w.ctx(), w.c, core.Draft{Chat: w.bobRef, Text: "one too many"})
 	require.NoError(t, err)
-	_, err = w.svc.Send(w.ctx(), w.c, draftID(t, out))
+	_, err = w.svc.Send(w.ctx(), w.c, confirm(t, out))
 	require.NoError(t, err)
 }
 
@@ -497,7 +497,7 @@ func TestSendRefusedByTelegram(t *testing.T) {
 	w := newWorld(t)
 	out, err := w.svc.Prepare(w.ctx(), w.c, core.Draft{Chat: w.bobRef, Text: "blocked?"})
 	require.NoError(t, err)
-	id := draftID(t, out)
+	id := confirm(t, out)
 	w.fake.Fail("messages.sendMessage", tgerr.New(403, "CHAT_WRITE_FORBIDDEN"))
 	_, err = w.svc.Send(w.ctx(), w.c, id)
 	require.Equal(t, "telegram_refused", refusal(t, err))
@@ -510,7 +510,7 @@ func TestSendWaitsOutAFlood(t *testing.T) {
 	w := newWorld(t)
 	out, err := w.svc.Prepare(w.ctx(), w.c, core.Draft{Chat: w.bobRef, Text: "after the wait"})
 	require.NoError(t, err)
-	id := draftID(t, out)
+	id := confirm(t, out)
 	w.fake.Fail("messages.sendMessage", tgerr.New(420, "FLOOD_WAIT_30"))
 	_, err = w.svc.Send(w.ctx(), w.c, id)
 	require.Equal(t, "flood_wait", refusal(t, err))
@@ -525,7 +525,7 @@ func TestSendRepeatedAfterALostAnswer(t *testing.T) {
 	out, err := w.svc.Prepare(w.ctx(), w.c, core.Draft{Chat: w.bobRef, Text: "only once"})
 	require.NoError(t, err)
 	w.fake.Fail("messages.sendMessage", tgerr.New(400, "RANDOM_ID_DUPLICATE"))
-	out, err = w.svc.Send(w.ctx(), w.c, draftID(t, out))
+	out, err = w.svc.Send(w.ctx(), w.c, confirm(t, out))
 	require.NoError(t, err)
 	require.Contains(t, out, "was already sent")
 }
@@ -581,10 +581,15 @@ func TestIdleClientStops(t *testing.T) {
 	require.Equal(t, 1, w.fake.Authorizations(w.a))
 }
 
-func draftID(t *testing.T, out string) string {
+// confirm is what the assistant passes to telegram_send_prepared: the send arguments on the last line of the draft's
+// answer, copied as they are.
+func confirm(t *testing.T, out string) core.Confirm {
 	t.Helper()
 	f := strings.Fields(out)
 	require.GreaterOrEqual(t, len(f), 2)
 	require.Equal(t, "Draft", f[0])
-	return strings.TrimSuffix(f[1], ",")
+	var in core.Confirm
+	require.NoError(t, json.Unmarshal([]byte(out[strings.LastIndexByte(out, '\n')+1:]), &in))
+	require.Equal(t, strings.TrimSuffix(f[1], ","), in.Draft)
+	return in
 }

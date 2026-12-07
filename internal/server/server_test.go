@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -471,7 +472,8 @@ func TestPeopleSeeOnlyTheirOwn(t *testing.T) {
 	require.Contains(t, ok(t, r.mcp("per_anna"), "telegram_search", map[string]any{"query": "Anna"}), "only for Anna")
 }
 
-// TestPrepareAndSendOverMCP: a draft, the person's yes, one send; a draft is used up.
+// TestPrepareAndSendOverMCP: a draft, the person's yes, one send; a draft is used up. The send's arguments carry
+// what the person says yes to (the client's approval dialog shows them), copied from the draft.
 func TestPrepareAndSendOverMCP(t *testing.T) {
 	r := newRig(t, rigOptions{})
 	a := r.fake.AddAccount("+99966 2 0001", "Anna", "Test", "")
@@ -485,29 +487,46 @@ func TestPrepareAndSendOverMCP(t *testing.T) {
 	require.Contains(t, draft, "Bob Builder")
 	require.Contains(t, draft, "Yes, at six.")
 	require.Empty(t, r.fake.Sent(), "preparing sends nothing")
-	id := draftID(t, draft)
-	require.Contains(t, ok(t, cs, "telegram_send_prepared", map[string]any{"draft": id}), "Sent")
+	args := sendArgs(t, draft)
+	require.Equal(t, map[string]any{"draft": args["draft"], "chat": ref, "to": "Bob Builder", "text": "Yes, at six."},
+		args)
+
+	// Only the draft id, as before M2: refused by the input schema; without the text: refused by the module. Nothing
+	// is sent, the draft stays.
+	text, refused := call(t, cs, "telegram_send_prepared", map[string]any{"draft": args["draft"]})
+	require.True(t, refused, text)
+	require.Contains(t, text, `missing properties: ["chat" "to"]`)
+	text, refused = call(t, cs, "telegram_send_prepared", map[string]any{"draft": args["draft"], "chat": ref,
+		"to": "Bob Builder"})
+	require.True(t, refused, text)
+	require.True(t, strings.HasPrefix(text, "Refused (mismatch): "), text)
+	wrong := maps.Clone(args)
+	wrong["text"] = "Yes, at seven."
+	text, refused = call(t, cs, "telegram_send_prepared", wrong)
+	require.True(t, refused)
+	require.Contains(t, text, "Refused (mismatch): the text of this call is not draft ")
+	require.Empty(t, r.fake.Sent())
+
+	require.Contains(t, ok(t, cs, "telegram_send_prepared", args), "Sent")
 	require.Len(t, r.fake.Sent(), 1)
-	text, refused := call(t, cs, "telegram_send_prepared", map[string]any{"draft": id})
+	text, refused = call(t, cs, "telegram_send_prepared", args)
 	require.True(t, refused, "a draft is sent once: %s", text)
 	require.Len(t, r.fake.Sent(), 1)
 
 	// Another person of the family cannot send it.
-	id = draftID(t, ok(t, cs, "telegram_prepare_message", map[string]any{"chat": ref, "text": "Second"}))
-	_, refused = call(t, r.mcp("per_olga"), "telegram_send_prepared", map[string]any{"draft": id})
+	args = sendArgs(t, ok(t, cs, "telegram_prepare_message", map[string]any{"chat": ref, "text": "Second"}))
+	_, refused = call(t, r.mcp("per_olga"), "telegram_send_prepared", args)
 	require.True(t, refused)
 	require.Len(t, r.fake.Sent(), 1)
 }
 
-func draftID(t *testing.T, text string) string {
+// sendArgs are the arguments of telegram_send_prepared as the draft's answer gives them, on its last line.
+func sendArgs(t *testing.T, draft string) map[string]any {
 	t.Helper()
-	i := strings.Index(text, "d_")
-	require.GreaterOrEqual(t, i, 0, text)
-	end := i + 2
-	for end < len(text) && (text[end] >= 'a' && text[end] <= 'z' || text[end] >= '0' && text[end] <= '9') {
-		end++
-	}
-	return text[i:end]
+	var args map[string]any
+	require.NoError(t, json.Unmarshal([]byte(draft[strings.LastIndexByte(draft, '\n')+1:]), &args), draft)
+	require.True(t, strings.HasPrefix(draft, "Draft "+args["draft"].(string)+", "), draft)
+	return args
 }
 
 // TestToolAnnotations: the read tools say they only read, the write tools do not.
@@ -521,6 +540,36 @@ func TestToolAnnotations(t *testing.T) {
 		i := slices.IndexFunc(m.Tools, func(mt contract.Tool) bool { return mt.Name == tool.Name })
 		require.GreaterOrEqual(t, i, 0, tool.Name)
 		require.Equal(t, m.Tools[i].Access == contract.AccessRead, tool.Annotations.ReadOnlyHint, tool.Name)
+	}
+}
+
+// TestSendBindsTheYes (SR-tglite M2): the send's own arguments carry the recipient, the text and the attachment, so
+// the client's approval dialog shows what goes out; the write tools that act at once say they must never be set to
+// "always allow", in the tools and in the manifest.
+func TestSendBindsTheYes(t *testing.T) {
+	r := newRig(t, rigOptions{})
+	res, err := r.mcp("per_a").ListTools(context.Background(), nil)
+	require.NoError(t, err)
+	tools := map[string]*mcp.Tool{}
+	for _, tool := range res.Tools {
+		tools[tool.Name] = tool
+	}
+	raw, err := json.Marshal(tools["telegram_send_prepared"].InputSchema)
+	require.NoError(t, err)
+	var schema struct {
+		Properties map[string]any `json:"properties"`
+		Required   []string       `json:"required"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &schema))
+	require.ElementsMatch(t, []string{"draft", "chat", "to", "text", "attachment"}, slices.Collect(maps.Keys(schema.Properties)))
+	require.ElementsMatch(t, []string{"draft", "chat", "to"}, schema.Required)
+	require.Contains(t, tools["telegram_send_prepared"].Description, "verbatim")
+	require.Contains(t, tools["telegram_send_prepared"].Description, "⟦U+…⟧ escapes")
+	m := manifest(t)
+	for _, name := range []string{"telegram_send_prepared", "telegram_mark_read"} {
+		require.Contains(t, tools[name].Description, `must never be set to "always allow"`, name)
+		i := slices.IndexFunc(m.Tools, func(mt contract.Tool) bool { return mt.Name == name })
+		require.Contains(t, m.Tools[i].Description, `never set it to "always allow"`, name)
 	}
 }
 
@@ -614,7 +663,7 @@ func TestAttachOverMCP(t *testing.T) {
 		"attach": map[string]any{"text_file": map[string]any{"name": "list.txt", "text": "bread\nmilk-marker-81aa\n"}}})
 	require.Contains(t, draft, `Attachment: the text file "list.txt" (text/plain, `)
 	require.Empty(t, r.fake.Sent())
-	require.Contains(t, ok(t, cs, "telegram_send_prepared", map[string]any{"draft": draftID(t, draft)}), "Sent")
+	require.Contains(t, ok(t, cs, "telegram_send_prepared", sendArgs(t, draft)), "Sent")
 	sent := r.fake.Sent()
 	require.Len(t, sent, 1)
 	require.Equal(t, []byte("bread\nmilk-marker-81aa\n"), sent[0].Data)

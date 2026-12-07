@@ -35,11 +35,13 @@ tools:
     access: write
   - name: telegram_send_prepared
     title: Send a prepared Telegram message
-    description: Sends a draft the person said yes to, once.
+    description: >-
+      Sends a draft the person said yes to, once; the call carries its recipient, text and attachment, and the
+      person's approval of it is the yes, so never set it to "always allow".
     access: write
   - name: telegram_mark_read
     title: Mark a Telegram chat read
-    description: The senders then see the read ticks.
+    description: The senders then see the read ticks; never set it to "always allow".
     access: write
 # Each person of the family connects their own Telegram; nobody sees anyone else's.
 setup_scope: person
