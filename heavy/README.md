@@ -11,13 +11,36 @@ with `replace github.com/devXpro/telegram => ../` pointing at the code next to i
 From the repository root:
 
 ```sh
-go -C heavy test ./...                       # the difftests and the seed corpus of FuzzDiff
-go -C heavy test -v -run 'Diff|Gotd' ./...   # the same, with the counts
+go -C heavy test ./...                       # the client tests, the difftests and the seed corpus of FuzzDiff
+go -C heavy test -v -run 'Diff|Gotd' ./...   # the difftests, with the counts
 go -C heavy test -run '^$' -fuzz '^FuzzDiff$' -fuzztime 5m ./tldiff/
 ```
 
 The first run downloads gotd into the module cache and compiles `tg`: give it ~6 GB of free RAM. A fuzz run
 compiles `tg` once more, with coverage instrumentation.
+
+## `client`: package `pkg/tglite` against gotd's `tgtest`
+
+Two in-process MTProto servers of gotd's `tgtest` (DC 1 and DC 2, loopback only) decode every request with gotd's
+`tg` types; a recording handler in front of each reads the generic wrappers off the requests as Telegram does. The
+tests run the real client (its copy of `mtproto`, the dialer, `pkg/tl`) against them:
+
+- `TestKeyExchangeAndInit`: key exchange, the key in the store and reused by the next run, `help.getConfig` (gotd's
+  layer-236 `Config` read with TDLib's layer-234 schema) refreshing the DC list, and the wrappers: every request in
+  `invokeWithoutUpdates`, each connection's first also in `invokeWithLayer(tdlib.Layer, initConnection(…))` with
+  the device.
+- `TestMigrate`, `TestLoggedInMigration`: `PHONE_MIGRATE_1`, and `USER_MIGRATE_1` for a logged-in user (the
+  authorization exported from DC 2 and imported on DC 1 first); the new home DC saved.
+- `TestFloodWait`, `TestRevokedSession`: a flood wait waited out, one too long handed to the caller;
+  `AUTH_KEY_UNREGISTERED` as `ErrSessionRevoked`.
+- `TestExportImportAuthorization`: a sign-in sets the user; a request for DC 1 exports and imports the authorization
+  once, the import being DC 1's first request.
+- `TestReconnectAfterServerDrop`, `TestIdleCloseAndReopen`: the server drops a connection, the client opens a new one;
+  an idle connection is closed and opened again on demand.
+
+```sh
+go -C heavy test -race ./client/
+```
 
 ## `tldiff`: package `pkg/tl` against gotd
 
