@@ -130,3 +130,36 @@ func TestInputUser(t *testing.T) {
 	_, err = p.InputUser(ctx, Peer{Kind: PeerChannel, ID: tSuper})
 	require.ErrorIs(t, err, ErrUnknownPeer)
 }
+
+// TestSendRefusesAProtectedPrivateChat: a re-send of media from a private chat that restricts saving content is
+// refused before anything is sent, though neither the message nor the media says so; from an open one it goes.
+func TestSendRefusesAProtectedPrivateChat(t *testing.T) {
+	ctx := context.Background()
+	alice := Peer{Kind: PeerUser, ID: tAlice, AccessHash: 12}
+	page := messagePage(msgrDecoded(t, z("messages.messages", tl.F("messages", []*tl.Object{
+		tMsg(8, z("peerUser", tl.F("user_id", tAlice)), tl.F("media", z("messageMediaPhoto", tl.F("photo", tPhoto(70))))),
+	}), tl.F("chats", tChats()), tl.F("users", tUsers()))))
+	src := page.Messages[0].Media
+	require.False(t, src.Protected)
+	require.Equal(t, PeerUser, src.Peer.Kind)
+	media, err := InputMediaPhoto(src.Raw, src.Protected)
+	require.NoError(t, err)
+
+	f := newMsgrFake(t, getFullUser(t, tAlice, 12, false, true),
+		getFullUser(t, tAlice, 12, false, false),
+		msgrStep{method: "messages.sendMedia", reply: msgrDecoded(t, z("updateShortSentMessage", tl.F("id", 61),
+			tl.F("date", 1765000061)))})
+	m := NewMessenger(f, nil, nil)
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	m.SetClock(func() time.Time { return now })
+	_, err = m.Send(ctx, alice, Outgoing{Media: media, Source: src})
+	require.ErrorIs(t, err, ErrProtectedContent)
+	on, err := m.MediaProtected(ctx, src)
+	require.NoError(t, err)
+	require.True(t, on, "cached")
+
+	now = now.Add(time.Minute) // the other side turned it off
+	s, err := m.Send(ctx, alice, Outgoing{Media: media, Source: src})
+	require.NoError(t, err)
+	require.Equal(t, 61, s.ID)
+}

@@ -66,3 +66,13 @@ func (m *Messenger) ChatProtected(ctx context.Context, peer Peer) (bool, error) 
 	m.protMu.Unlock()
 	return on, nil
 }
+
+// MediaProtected reports whether md may not be downloaded or sent on: its message, or its group or channel,
+// restricts saving content (md.Protected), or its private chat does (ChatProtected). Callers check it before a
+// Download; Send checks it itself for a re-send.
+func (m *Messenger) MediaProtected(ctx context.Context, md *Media) (bool, error) {
+	if md.Protected {
+		return true, nil
+	}
+	return m.ChatProtected(ctx, md.Peer)
+}

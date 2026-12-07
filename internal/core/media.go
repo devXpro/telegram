@@ -66,13 +66,10 @@ func (s *Service) mediaMessage(ctx context.Context, p *person, l *live, ref stri
 }
 
 // mayCopy refuses the media of a message that may not be saved or sent on: the message or its group or channel
-// restricts saving content (md.Protected), or its private chat does (a setting Telegram keeps in the other user's
-// full profile, read once a minute; tglite's ChatProtected).
+// restricts saving content, or its private chat does (a setting Telegram keeps in the other user's full profile,
+// read once a minute; tglite's MediaProtected).
 func mayCopy(ctx context.Context, l *live, md *tglite.Media) error {
-	if md.Protected {
-		return protected()
-	}
-	on, err := l.msgr.ChatProtected(ctx, md.Peer)
+	on, err := l.msgr.MediaProtected(ctx, md)
 	switch {
 	case err != nil:
 		return err

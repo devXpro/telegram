@@ -55,7 +55,8 @@ var (
 )
 
 // Send sends a message to peer: text (messages.sendMessage) or media with a caption (messages.sendMedia). A
-// re-send of protected content is refused with ErrProtectedContent before anything is sent.
+// re-send of protected content is refused with ErrProtectedContent before anything is sent: the source message, its
+// group or channel, or its private chat restricts saving content (MediaProtected; one users.getFullUser a minute).
 //
 // The request may be repeated by the client after a failure whose outcome is unknown (Call semantics, not Once):
 // the random id makes that safe, and a repeat that finds the first one delivered returns AlreadySent.
@@ -66,6 +67,14 @@ func (m *Messenger) Send(ctx context.Context, peer Peer, out Outgoing) (Sent, er
 	if out.Media != nil {
 		if err := checkResend(out.Media, out.Source); err != nil {
 			return Sent{}, err
+		}
+		if out.Source != nil { // a re-send: its private chat may restrict saving content too
+			switch on, err := m.MediaProtected(ctx, out.Source); {
+			case err != nil:
+				return Sent{}, err
+			case on:
+				return Sent{}, ErrProtectedContent
+			}
 		}
 	}
 	in, err := m.peers.InputPeer(ctx, peer)
