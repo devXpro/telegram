@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -222,4 +223,87 @@ func TestMediaRefusals(t *testing.T) {
 	require.Equal(t, "no_media", refusal(t, err))
 	_, err = w.svc.Media(w.ctx(), w.c, w.ref(99999), "")
 	require.Equal(t, "no_media", refusal(t, err))
+}
+
+// TestPrivateChatProtected (SR-tglite H1): "Restrict saving content" of a private chat lives in the other user's full
+// profile, not on the chat's messages. Whichever side turned it on, the chat's media shows as protected in a read,
+// telegram_media refuses it, and a media_ref refuses it at the draft and at the send. One request a minute per chat.
+func TestPrivateChatProtected(t *testing.T) {
+	for name, side := range map[string]struct{ my, peer bool }{"by the person": {my: true}, "by Bob": {peer: true}} {
+		w := newMediaWorld(t)
+		w.fake.SetPrivateNoForwards(w.a, w.bob, side.my, side.peer)
+
+		out, err := w.svc.Read(w.ctx(), w.c, w.bobRef, 0, 100)
+		require.NoError(t, err, name)
+		n := 0
+		for _, m := range decode(t, out).Messages {
+			if m.Media != nil && m.Media.Ref != "" {
+				require.True(t, m.Media.Protected, "%s: message %d", name, m.ID)
+				n++
+			}
+		}
+		require.Equal(t, 8, n, name)
+		_, err = w.svc.Read(w.ctx(), w.c, w.bobRef, 0, 100)
+		require.NoError(t, err)
+		require.Equal(t, 1, w.fake.Called("users.getFullUser"), "%s: one request for the chat, cached", name)
+
+		for _, msg := range []int{w.photoMsg, w.pngMsg, w.txtMsg, w.videoMsg} {
+			_, err = w.svc.Media(w.ctx(), w.c, w.ref(msg), "")
+			require.Equal(t, "protected", refusal(t, err), "%s: message %d", name, msg)
+		}
+		_, err = w.svc.Prepare(w.ctx(), w.c, core.Draft{Chat: w.famRef, Attach: &core.Attach{
+			MediaRef: w.ref(w.photoMsg)}})
+		require.Equal(t, "protected", refusal(t, err), name)
+		require.Zero(t, w.fake.Called("upload.getFile"), name)
+		require.Equal(t, 1, w.fake.Called("users.getFullUser"), name)
+
+		// Turned on after the draft: the send asks again once the minute has passed, and refuses.
+		w.fake.SetPrivateNoForwards(w.a, w.bob, false, false)
+		w.clk.Advance(time.Minute)
+		draft := w.prepare(w.famRef, "", &core.Attach{MediaRef: w.ref(w.pdfMsg)})
+		w.fake.SetPrivateNoForwards(w.a, w.bob, side.my, side.peer)
+		w.clk.Advance(time.Minute)
+		_, err = w.svc.Send(w.ctx(), w.c, draftID(t, draft))
+		require.Equal(t, "protected", refusal(t, err), name)
+		require.Zero(t, w.fake.Called("messages.sendMedia"), name)
+		require.Empty(t, w.fake.Sent(), name)
+	}
+}
+
+// TestPrivateChatNotProtected: an unprotected private chat costs one request a minute, and nothing for chats with
+// no media to show or for groups.
+func TestPrivateChatNotProtected(t *testing.T) {
+	w := newMediaWorld(t)
+	_, err := w.svc.Read(w.ctx(), w.c, w.botRef, 0, 0)
+	require.NoError(t, err)
+	_, err = w.svc.Read(w.ctx(), w.c, w.secret.Ref(), 0, 0)
+	require.NoError(t, err)
+	require.Zero(t, w.fake.Called("users.getFullUser"), "no media, or a group: no request")
+	m, _ := w.media(w.ref(w.photoMsg), "")
+	require.Equal(t, "image", m.Content)
+	w.send(w.prepare(w.famRef, "", &core.Attach{MediaRef: w.ref(w.photoMsg)}))
+	require.Equal(t, 1, w.fake.Called("users.getFullUser"))
+}
+
+// TestNoForwardsActions: the service messages that turn content protection of a private chat on or off, or ask the
+// other side to, say what they do.
+func TestNoForwardsActions(t *testing.T) {
+	w := newWorld(t)
+	f, bob := w.fake, w.bob.Peer()
+	f.Say(w.a, bob, w.bob, "", tglitetest.Service(tl.Obj("messageActionNoForwardsToggle",
+		tl.F("prev_value", false), tl.F("new_value", true))))
+	f.Say(w.a, bob, nil, "", tglitetest.Service(tl.Obj("messageActionNoForwardsToggle",
+		tl.F("prev_value", true), tl.F("new_value", false))))
+	f.Say(w.a, bob, w.bob, "", tglitetest.Service(tl.Obj("messageActionNoForwardsRequest",
+		tl.F("prev_value", false), tl.F("new_value", true))))
+	f.Say(w.a, bob, w.bob, "", tglitetest.Service(tl.Obj("messageActionNoForwardsRequest", tl.F("expired", true),
+		tl.F("prev_value", true), tl.F("new_value", false))))
+	out, err := w.svc.Read(w.ctx(), w.c, w.bobRef, 0, 4)
+	require.NoError(t, err)
+	var got []string
+	for _, m := range decode(t, out).Messages {
+		got = append(got, m.Action)
+	}
+	require.Equal(t, []string{"saving content restricted", "saving content allowed",
+		"asks to restrict saving content", "asks to allow saving content (the request expired)"}, got)
 }

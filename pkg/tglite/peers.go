@@ -307,6 +307,25 @@ func (p *Peers) InputChannel(ctx context.Context, peer Peer) (*tl.Object, error)
 	return &tl.Object{Name: "inputChannel", Fields: in.Fields}, nil
 }
 
+// InputUser is the TL InputUser of a user: inputUserSelf for the person, inputUser, or inputUserFromMessage for a
+// min-only one.
+func (p *Peers) InputUser(ctx context.Context, peer Peer) (*tl.Object, error) {
+	if peer.Kind != PeerUser {
+		return nil, &UnknownPeerError{Ref: peer.Ref()}
+	}
+	in, err := p.InputPeer(ctx, peer)
+	if err != nil {
+		return nil, err
+	}
+	switch in.Name {
+	case "inputPeerSelf":
+		return tl.Obj("inputUserSelf"), nil
+	case "inputPeerUserFromMessage":
+		return &tl.Object{Name: "inputUserFromMessage", Fields: in.Fields}, nil
+	}
+	return &tl.Object{Name: "inputUser", Fields: in.Fields}, nil
+}
+
 // offsetPeer is the InputPeer of a pagination offset: Telegram uses it only to order results, so a peer the cache
 // does not know goes with a zero hash (as TDLib does), and the zero Peer is inputPeerEmpty.
 func (p *Peers) offsetPeer(ctx context.Context, peer Peer) *tl.Object {

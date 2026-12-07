@@ -62,6 +62,8 @@ func (t *Telegram) handle(key *authKey, dc int, req *tl.Object) (tl.Value, error
 		return nil, errUnauthorized
 	}
 	switch name {
+	case "users.getFullUser":
+		return t.getFullUser(a, req)
 	case "users.getUsers":
 		return t.getUsers(a, req), nil
 	case "messages.getDialogs":
@@ -694,6 +696,32 @@ func (t *Telegram) getUsers(a *Account, req *tl.Object) tl.Value {
 		}
 	}
 	return out
+}
+
+// getFullUser answers users.getFullUser with what the fake knows: the private chat's noforwards flags.
+func (t *Telegram) getFullUser(a *Account, req *tl.Object) (tl.Value, error) {
+	in, _ := req.Obj("id")
+	u := a.User
+	if in.Is("inputUser") {
+		var ok bool
+		if u, ok = t.users[longOf(in, "user_id")]; !ok || u.AccessHash != longOf(in, "access_hash") {
+			return nil, tgerr.New(400, "USER_ID_INVALID")
+		}
+	} else if !in.Is("inputUserSelf") {
+		return nil, tgerr.New(400, "USER_ID_INVALID")
+	}
+	full := tl.Obj("userFull", tl.F("id", u.ID), tl.F("settings", tl.Obj("peerSettings")),
+		tl.F("notify_settings", tl.Obj("peerNotifySettings")), tl.F("common_chats_count", 0))
+	if d, ok := a.dialogs[u.Peer().Key()]; ok && u != a.User {
+		if d.noforwardsMy {
+			full.Fields = append(full.Fields, tl.F("noforwards_my_enabled", true))
+		}
+		if d.noforwardsPeer {
+			full.Fields = append(full.Fields, tl.F("noforwards_peer_enabled", true))
+		}
+	}
+	return tl.Obj("users.userFull", tl.F("full_user", full), tl.F("chats", []*tl.Object{}),
+		tl.F("users", []*tl.Object{t.userObject(a, u)})), nil
 }
 
 // ---- sending ----

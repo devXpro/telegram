@@ -252,8 +252,8 @@ func (s *Service) resolveSource(ctx context.Context, p *person, l *live, a *atta
 		return err
 	}
 	md := m.Media
-	if md.Protected {
-		return protected()
+	if err := mayCopy(ctx, l, md); err != nil {
+		return err
 	}
 	a.src = source{ref: a.src.ref, chat: ch, msgID: m.ID, kind: md.Kind, name: md.FileName, mime: md.MIME,
 		size: md.Size, file: fileOf(md.Raw)}
@@ -371,8 +371,8 @@ func (s *Service) sendAgain(ctx context.Context, p *person, l *live, d *draft, o
 			return tglite.Sent{}, err
 		}
 		md := m.Media
-		if md.Protected {
-			return tglite.Sent{}, protected()
+		if err := mayCopy(ctx, l, md); err != nil {
+			return tglite.Sent{}, err
 		}
 		if fileOf(md.Raw) != d.att.src.file {
 			return tglite.Sent{}, mediaChanged()

@@ -91,8 +91,9 @@ func (s *Service) newLive(c Caller, p *person, conn tgclient.Conn, box *vault.Bo
 	if me.ID != 0 {
 		peers.SetSelf(me.ID)
 	}
-	return &live{conn: conn, self: me, last: s.now(),
-		msgr: tglite.NewMessenger(paced{Invoker: conn, p: p}, peers, s.log.Named("tglite"))}
+	msgr := tglite.NewMessenger(paced{Invoker: conn, p: p}, peers, s.log.Named("tglite"))
+	msgr.SetClock(s.now) // a private chat's protection is trusted a minute of the module's clock
+	return &live{conn: conn, self: me, last: s.now(), msgr: msgr}
 }
 
 // Refusals of the tools.

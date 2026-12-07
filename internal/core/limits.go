@@ -24,6 +24,7 @@ var pacedMethods = map[string]bool{
 	"messages.searchGlobal": true,
 	"messages.getMessages":  true,
 	"channels.getMessages":  true,
+	"users.getFullUser":     true,
 }
 
 // paced is the person's Telegram as their Messenger calls it: the reads wait their turn.

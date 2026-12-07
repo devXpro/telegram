@@ -77,6 +77,9 @@ type dialog struct {
 	messages []*message // ascending ids
 	readIn   int        // read_inbox_max_id
 	pinned   bool
+	// noforwardsMy and noforwardsPeer: a private chat restricts saving content, set by the account or by the
+	// other user (userFull's noforwards_my_enabled, noforwards_peer_enabled).
+	noforwardsMy, noforwardsPeer bool
 }
 
 func (d *dialog) top() *message {
@@ -346,6 +349,15 @@ func (t *Telegram) AddChannel(title string, broadcast, canPost bool) *Chat {
 func (t *Telegram) SetNoForwards(c *Chat, on bool) {
 	t.mu.Lock()
 	c.NoForwards = on
+	t.mu.Unlock()
+}
+
+// SetPrivateNoForwards switches "Restrict saving content" of account a's private chat with user u: my as turned on
+// by the account, peer as turned on by u. Telegram tells it only in users.getFullUser, not on the chat's messages.
+func (t *Telegram) SetPrivateNoForwards(a *Account, u *User, my, peer bool) {
+	t.mu.Lock()
+	d := a.dialog(u.Peer())
+	d.noforwardsMy, d.noforwardsPeer = my, peer
 	t.mu.Unlock()
 }
 

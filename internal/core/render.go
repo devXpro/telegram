@@ -180,6 +180,30 @@ func actionName(tlName string) string {
 	return b.String()
 }
 
+// actionText says what a service message did: the actions that restrict saving content in a private chat say what
+// they changed ("saving content restricted"), the others are named by actionName.
+func actionText(m tglite.Message) string {
+	a, _ := m.Raw.Obj("action")
+	on, _ := a.Bool("new_value")
+	switch m.Action {
+	case "messageActionNoForwardsToggle":
+		if on {
+			return "saving content restricted"
+		}
+		return "saving content allowed"
+	case "messageActionNoForwardsRequest":
+		what := "asks to allow saving content"
+		if on {
+			what = "asks to restrict saving content"
+		}
+		if expired, _ := a.Bool("expired"); expired {
+			what += " (the request expired)"
+		}
+		return what
+	}
+	return actionName(m.Action)
+}
+
 // clip shortens text to n characters on one line.
 func clip(text string, n int) string {
 	text = strings.Join(strings.Fields(text), " ")
@@ -226,7 +250,7 @@ func (s *Service) message(m tglite.Message, ent tglite.Entities, me self) (messa
 		}
 		return out, true
 	case tglite.MessageService:
-		out := message{ID: m.ID, Time: s.clock(m.Date), Action: actionName(m.Action)}
+		out := message{ID: m.ID, Time: s.clock(m.Date), Action: actionText(m)}
 		if m.From != nil {
 			out.from(*m.From, ent, me)
 		}

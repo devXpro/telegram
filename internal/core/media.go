@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 
+	"go.uber.org/zap"
+
 	"github.com/devXpro/telegram/pkg/tglite"
 	"github.com/devXpro/telegram/pkg/tl"
 )
@@ -61,6 +63,49 @@ func (s *Service) mediaMessage(ctx context.Context, p *person, l *live, ref stri
 	}
 	return tglite.Message{}, nil, &Error{Code: "no_media", Words: fmt.Sprintf("Message #%d in %s (%s) has no "+
 		"photo or file now: it was deleted or edited. Read the chat again.", id, ch.title, ch.ref)}
+}
+
+// mayCopy refuses the media of a message that may not be saved or sent on: the message or its group or channel
+// restricts saving content (md.Protected), or its private chat does (a setting Telegram keeps in the other user's
+// full profile, read once a minute; tglite's ChatProtected).
+func mayCopy(ctx context.Context, l *live, md *tglite.Media) error {
+	if md.Protected {
+		return protected()
+	}
+	on, err := l.msgr.ChatProtected(ctx, md.Peer)
+	switch {
+	case err != nil:
+		return err
+	case on:
+		return protected()
+	}
+	return nil
+}
+
+// markProtected marks the media of msgs protected when their private chat peer restricts saving content: one
+// request a minute per chat, and none when no media would show unprotected. When Telegram does not tell, the media
+// is marked protected; telegram_media and media_ref ask again anyway.
+func (s *Service) markProtected(ctx context.Context, l *live, peer tglite.Peer, msgs []tglite.Message) {
+	if peer.Kind != tglite.PeerUser {
+		return
+	}
+	var open []*tglite.Media
+	for _, m := range msgs {
+		if md := m.Media; md != nil && md.Raw != nil && !md.Protected {
+			open = append(open, md)
+		}
+	}
+	if len(open) == 0 {
+		return
+	}
+	on, err := l.msgr.ChatProtected(ctx, peer)
+	if err != nil {
+		s.log.Warn("a private chat's content protection is unknown: its media is shown as protected", zap.Error(err))
+		on = true
+	}
+	for _, md := range open {
+		md.Protected = md.Protected || on
+	}
 }
 
 // MediaAnswer is the answer of telegram_media: Text is JSON about the media, and Image its picture when there is one
@@ -122,8 +167,8 @@ func (s *Service) Media(ctx context.Context, c Caller, ref, size string) (MediaA
 			return MediaAnswer{}, err
 		}
 		md := m.Media
-		if md.Protected {
-			return MediaAnswer{}, protected()
+		if err := mayCopy(ctx, l, md); err != nil {
+			return MediaAnswer{}, err
 		}
 		ans := mediaAnswer{Chat: chatRef{Ref: ch.ref, Kind: ch.kind, Title: ch.title}, Message: m.ID,
 			Media: mediaOf(m), Content: "none", Untrusted: untrustedFile}

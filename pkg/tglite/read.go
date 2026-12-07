@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
+	"time"
 
 	"github.com/gotd/td/tgerr"
 	"go.uber.org/zap"
@@ -27,6 +29,10 @@ type Messenger struct {
 	inv   Invoker
 	peers *Peers
 	log   *zap.Logger
+	now   func() time.Time
+
+	protMu sync.Mutex
+	prot   map[Peer]protection // ChatProtected's cache
 }
 
 // NewMessenger returns a Messenger; a nil peers keeps them in memory only, a nil log logs nothing.
@@ -37,8 +43,12 @@ func NewMessenger(inv Invoker, peers *Peers, log *zap.Logger) *Messenger {
 	if log == nil {
 		log = zap.NewNop()
 	}
-	return &Messenger{inv: inv, peers: peers, log: log}
+	return &Messenger{inv: inv, peers: peers, log: log, now: time.Now}
 }
+
+// SetClock makes the Messenger tell time by now (ChatProtected's cache) rather than by time.Now. Call it before the
+// Messenger is used.
+func (m *Messenger) SetClock(now func() time.Time) { m.now = now }
 
 // Messenger returns a Messenger over c with the person's peers.
 func (c *Client) Messenger(peers *Peers) *Messenger { return NewMessenger(c, peers, c.log) }

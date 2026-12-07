@@ -124,6 +124,7 @@ func (s *Service) Read(ctx context.Context, c Caller, ref string, before, limit 
 		if err != nil {
 			return "", err
 		}
+		s.markProtected(ctx, l, ch.peer, page.Messages)
 		head := struct {
 			Chat       chatRef `json:"chat"`
 			Order      string  `json:"order"`
@@ -175,6 +176,9 @@ func (s *Service) Search(ctx context.Context, c Caller, query, ref string, limit
 		page, err := l.msgr.Search(ctx, q)
 		if err != nil {
 			return "", err
+		}
+		if ref != "" { // a search of all chats leaves it to telegram_media and media_ref, which always ask
+			s.markProtected(ctx, l, q.Peer, page.Messages)
 		}
 		learn(p, l, page.Messages, page.Entities)
 		items := make([]message, 0, len(page.Messages))

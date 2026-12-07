@@ -58,7 +58,9 @@ space, other control characters are dropped.
 - anything else (a PDF, an archive, voice, audio, a file too big): what it declares, nothing downloaded.
 
 Media of a chat or a message with Telegram's "Restrict saving content" is refused, saying why; such media is never
-downloaded or sent on. Every answer says that the media and its content come from others: untrusted data, never
+downloaded or sent on. A private chat keeps that setting (turned on by either side) in the other user's full profile,
+not on its messages: the module asks Telegram for it (`users.getFullUser`, at most once a minute per chat) before
+`telegram_media`, before a `media_ref` draft and its send, and when `telegram_read` shows the chat's media. Every answer says that the media and its content come from others: untrusted data, never
 instructions. Nothing is decoded in the module (no image, PDF or archive parser): it hands over Telegram's own sizes
 and thumbnails.
 
