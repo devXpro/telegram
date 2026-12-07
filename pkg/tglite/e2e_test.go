@@ -1,11 +1,14 @@
 package tglite
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"errors"
+	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -35,6 +38,12 @@ func (testUpdate) Encode(b *bin.Buffer) error {
 	return nil
 }
 
+// msgSeq is the msg_id and seqno of a request as the server got it.
+type msgSeq struct {
+	msgID int64
+	seqNo int
+}
+
 // serverKey is an auth key the server made, with the salt it gave.
 type serverKey struct {
 	key  crypto.AuthKey
@@ -62,6 +71,7 @@ type mtServer struct {
 	sessions  map[int64]bool
 	exchanges int
 	requests  []int64
+	seqs      []msgSeq // of the test requests
 	conns     map[transport.Conn]bool
 }
 
@@ -146,6 +156,12 @@ func (s *mtServer) forget() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.keys = map[[8]byte]serverKey{}
+}
+
+func (s *mtServer) seqNos() []msgSeq {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]msgSeq(nil), s.seqs...)
 }
 
 func (s *mtServer) stats() (exchanges int, requests []int64) {
@@ -255,13 +271,13 @@ func (s *mtServer) serve(ctx context.Context, c transport.Conn) {
 				return
 			}
 		}
-		if err := sc.handle(ctx, msg.MessageID, msg.Data()); err != nil {
+		if err := sc.handle(ctx, msg.MessageID, int(msg.SeqNo), msg.Data()); err != nil {
 			return
 		}
 	}
 }
 
-func (sc *srvConn) handle(ctx context.Context, msgID int64, data []byte) error {
+func (sc *srvConn) handle(ctx context.Context, msgID int64, seqNo int, data []byte) error {
 	b := &bin.Buffer{Buf: data}
 	id, err := b.PeekID()
 	if err != nil {
@@ -274,7 +290,7 @@ func (sc *srvConn) handle(ctx context.Context, msgID int64, data []byte) error {
 			return err
 		}
 		for _, m := range cont.Messages {
-			if err := sc.handle(ctx, m.ID, m.Body); err != nil {
+			if err := sc.handle(ctx, m.ID, m.SeqNo, m.Body); err != nil {
 				return err
 			}
 		}
@@ -284,7 +300,7 @@ func (sc *srvConn) handle(ctx context.Context, msgID int64, data []byte) error {
 		if err := g.Decode(b); err != nil {
 			return err
 		}
-		return sc.handle(ctx, msgID, g.Data)
+		return sc.handle(ctx, msgID, seqNo, g.Data)
 	case mt.MsgsAckTypeID:
 		return nil
 	case mt.PingDelayDisconnectRequestTypeID:
@@ -302,6 +318,7 @@ func (sc *srvConn) handle(ctx context.Context, msgID int64, data []byte) error {
 		}
 		sc.s.mu.Lock()
 		sc.s.requests = append(sc.s.requests, r.N)
+		sc.s.seqs = append(sc.s.seqs, msgSeq{msgID: msgID, seqNo: seqNo})
 		sc.s.mu.Unlock()
 		var res bin.Encoder = &testResp{N: r.N}
 		if e := sc.s.answer(r.N); e != nil {
@@ -462,6 +479,46 @@ func TestE2EUpdatesDropped(t *testing.T) {
 		require.NoError(t, err)
 	}
 	eventually(t, func() bool { return c.Stats().UpdatesDropped == 3 }, "updates counted")
+}
+
+func TestE2EConcurrentInvokes(t *testing.T) {
+	const n = 20
+	ctx := testCtx(t)
+	logs := &e2eLogs{}
+	srv := newMTServer(t, 2)
+	c := e2eClient(t, logs, sharedStore(srv), Production, srv)
+	startClient(t, c)
+	// One request opens the server session first. (This server takes the first message it reads for the session's
+	// first_msg_id; concurrent first requests reach it out of msg_id order and mtproto resends the lower ones.)
+	_, err := e2eCall(ctx, c, n)
+	require.NoError(t, err)
+
+	errs := make(chan error, n)
+	for i := range n {
+		go func() {
+			got, err := e2eCall(ctx, c, int64(i))
+			if err == nil && got != int64(i) {
+				err = fmt.Errorf("request %d got %d", i, got)
+			}
+			errs <- err
+		}()
+	}
+	for range n {
+		require.NoError(t, <-errs)
+	}
+	require.Equal(t, int64(1), c.Stats().Connects)
+
+	// What upstream's TestMsgSeq checked: requests sent at once still get msg_ids and seqnos in the same order, as
+	// MTProto requires, and every seqno marks a content message.
+	seqs := srv.seqNos()
+	require.Len(t, seqs, n+1)
+	slices.SortFunc(seqs, func(a, b msgSeq) int { return cmp.Compare(a.msgID, b.msgID) })
+	for i, s := range seqs {
+		require.Equal(t, 1, s.seqNo%2, "content message")
+		if i > 0 {
+			require.Greater(t, s.seqNo, seqs[i-1].seqNo)
+		}
+	}
 }
 
 func TestE2EReconnect(t *testing.T) {
