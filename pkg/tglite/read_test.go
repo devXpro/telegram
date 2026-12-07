@@ -501,3 +501,44 @@ func TestMessengerLogs(t *testing.T) {
 		}
 	}
 }
+
+// TestMessengerOverClient: the Client is an Invoker; outside Run its calls end with ErrNotRunning.
+func TestMessengerOverClient(t *testing.T) {
+	c, err := New(Config{AppID: 1, AppHash: "0123456789abcdef0123456789abcdef", Store: &MemoryStore{}})
+	require.NoError(t, err)
+	m := c.Messenger(nil)
+	_, err = m.History(context.Background(), Peer{Kind: PeerChat, ID: tGroup}, HistoryQuery{})
+	require.ErrorIs(t, err, ErrNotRunning)
+}
+
+func TestMessengerSmallParts(t *testing.T) {
+	require.Equal(t, 20, pageLimit(0))
+	require.Equal(t, 100, pageLimit(500))
+	require.Equal(t, 7, pageLimit(7))
+	require.Equal(t, "tglite: unknown peer u5", (&UnknownPeerError{Ref: "u5"}).Error())
+	_, ok := Entities{}.ChatOf(Peer{Kind: PeerUser, ID: 1})
+	require.False(t, ok)
+	require.Equal(t, &Poll{}, pollOf(nil))
+
+	// A decoded input (vectors as []tl.Value) is checked the same way.
+	paid := msgrDecoded(t, z("inputMediaPaidMedia", tl.F("stars_amount", int64(1)), tl.F("extended_media",
+		[]*tl.Object{z("inputMediaDocument", tl.F("id", z("inputDocument", tl.F("id", int64(4)),
+			tl.F("access_hash", int64(5)), tl.F("file_reference", []byte{6}))))})))
+	require.ErrorIs(t, checkResend(paid, nil), ErrResendSource)
+	require.NoError(t, checkResend(paid, &Media{Raw: z("document", tl.F("id", int64(4)))}))
+
+	// A list that never ends stops after a bounded number of pages.
+	steps := make([]msgrStep, 0, 11)
+	for i := range 11 {
+		steps = append(steps, msgrStep{method: "messages.getDialogs", reply: dialogsSlice(t, 100000,
+			[]*tl.Object{tDialog(tPeerUser(int64(5000+i)), 100-i)}, []*tl.Object{tMsg(100-i, tPeerUser(int64(5000+i)))})})
+	}
+	m := NewMessenger(newMsgrFake(t, steps...), nil, nil)
+	list, err := m.ListDialogs(context.Background(), 100)
+	require.NoError(t, err)
+	require.True(t, list.More)
+	require.Len(t, list.Dialogs, 11)
+	list, err = m.ListDialogs(context.Background(), 0)
+	require.NoError(t, err)
+	require.Empty(t, list.Dialogs)
+}
