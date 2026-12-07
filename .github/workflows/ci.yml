@@ -1,0 +1,119 @@
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to the same ref cancels the run in progress.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Budget rules (docs of the owner's plan): ubuntu-latest only, no artifacts, a timeout on every job. The nested module
+# heavy/ (gotd's generated tg package, about 6 GB to compile) never runs here: it runs on the maintainer's Mac.
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # setup-go reads the go.mod toolchain directive (a patched go1.26.x), not only the bare go line.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: v2.12.2
+          args: --build-tags integration
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: go test -race ./...
+
+  # The Mongo store suites. internal/testmongo starts its own container unless TELEGRAM_TEST_MONGO names a server,
+  # so CI hands it the service container.
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      mongo:
+        image: mongo:8.0
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand({ping:1})'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      TELEGRAM_TEST_MONGO: mongodb://127.0.0.1:27017/?directConnection=true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: go test -race -tags integration ./...
+
+  # Native Go fuzzing, 30 s per target (.github/scripts/fuzz.sh finds the targets itself). A crash prints the failing
+  # input; nothing is uploaded.
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        pkg: [./pkg/tl, ./pkg/tglite]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: .github/scripts/fuzz.sh ${{ matrix.pkg }}
+
+  # The image build under the hub deployer's limits (2 GiB, 2 CPUs); fails above 1 GiB of memory or 5 minutes and
+  # prints both numbers. gotd's tg package alone would not fit: this is the guard that it never comes back.
+  build-budget:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: .github/scripts/build-budget.sh .
+
+  # The hub's own conformance check of the module (31 checks), with the public family-hub at the version go.mod pins.
+  module-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Check out family-hub at the pinned version
+        run: |
+          version=$(go list -m -f '{{.Version}}' github.com/devXpro/family-hub)
+          echo "family-hub $version"
+          git clone --quiet --depth 1 --branch "$version" https://github.com/devXpro/family-hub.git "$RUNNER_TEMP/family-hub"
+      - run: make check FAMILY_HUB="$RUNNER_TEMP/family-hub"
