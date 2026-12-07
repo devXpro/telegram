@@ -95,6 +95,10 @@ type fileTestServer struct {
 	parts       map[int64]map[int32][]byte
 	inflight    int
 	maxInflight int
+	// fill and full: see fillWindow; full is nil once the window filled.
+	fill    int
+	entered int
+	full    chan struct{}
 }
 
 func newFileTestServer(t *testing.T) *fileTestServer {
@@ -157,16 +161,38 @@ func (s *fileTestServer) answer(ctx context.Context, fc *fakeConn, in bin.Encode
 	return tgerr.New(400, "METHOD_NOT_EXPECTED")
 }
 
-// enter counts a file call in flight for its duration, held for s.delay; leave is deferred by the caller.
+// enter counts a file call in flight for its duration, held for s.delay; leave is deferred by the caller. Before the
+// window is full (fillWindow), a call also waits for the window's other calls, so that a test sees them in flight
+// together however slow the machine.
 func (s *fileTestServer) enter(ctx context.Context) (leave func(), err error) {
 	s.mu.Lock()
 	s.inflight++
 	s.maxInflight = max(s.maxInflight, s.inflight)
+	s.entered++
+	full := s.full
+	if s.entered <= 2 {
+		// A connection's first request goes alone (initConnection: the others wait for its answer), and the chunk
+		// asked with it may be answered before the other one arrives: the window fills from the third call on.
+		full = nil
+	}
+	if s.full != nil && s.inflight >= s.fill {
+		close(s.full)
+		s.full = nil
+	}
 	s.mu.Unlock()
 	leave = func() {
 		s.mu.Lock()
 		s.inflight--
 		s.mu.Unlock()
+	}
+	if full != nil {
+		select {
+		case <-full:
+		case <-ctx.Done():
+			return leave, ctx.Err()
+		case <-time.After(waitBudget):
+			s.t.Error("the window never filled")
+		}
 	}
 	if s.delay > 0 {
 		select {
@@ -176,6 +202,13 @@ func (s *fileTestServer) enter(ctx context.Context) (leave func(), err error) {
 		}
 	}
 	return leave, nil
+}
+
+// fillWindow holds the file calls from the third one on until n of them are in flight at once.
+func (s *fileTestServer) fillWindow(n int) {
+	s.mu.Lock()
+	s.fill, s.full = n, make(chan struct{})
+	s.mu.Unlock()
 }
 
 func (s *fileTestServer) getFile(ctx context.Context, fc *fakeConn, call *tl.Object, out bin.Decoder) error {
@@ -358,6 +391,7 @@ func TestDownloadWindow(t *testing.T) {
 	ctx := testCtx(t)
 	tc, srv := fileTestClient(t)
 	srv.delay = 5 * time.Millisecond
+	srv.fillWindow(fileWindow)
 	data := fileTestData(3<<20+5, 2)
 	srv.add(fileKey{id: 7}, data, 2, "ref")
 
@@ -750,6 +784,7 @@ func TestUploadWindow(t *testing.T) {
 	ctx := testCtx(t)
 	tc, srv := fileTestClient(t)
 	srv.delay = 5 * time.Millisecond
+	srv.fillWindow(fileWindow)
 	data := fileTestData(3<<20, 9)
 	_, _, err := tc.Upload(ctx, bytes.NewReader(data), int64(len(data)), "f.bin")
 	require.NoError(t, err)
