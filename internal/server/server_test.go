@@ -1,0 +1,560 @@
+package server_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gotd/td/tg"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/devXpro/family-hub/pkg/conformance"
+	"github.com/devXpro/family-hub/pkg/contract"
+	"github.com/devXpro/family-hub/pkg/contract/sealed"
+
+	"github.com/devXpro/telegram/internal/core"
+	"github.com/devXpro/telegram/internal/coretest"
+	"github.com/devXpro/telegram/internal/server"
+	"github.com/devXpro/telegram/internal/store"
+	"github.com/devXpro/telegram/internal/testlog"
+	"github.com/devXpro/telegram/internal/tgclient"
+	"github.com/devXpro/telegram/internal/tgfake"
+)
+
+const (
+	issuer = "https://hub.example.org"
+	module = "telegram"
+	acc    = "acc_test"
+)
+
+// rig is the module behind HTTP as the hub sees it, with a fake Telegram.
+type rig struct {
+	t       *testing.T
+	ts      *httptest.Server
+	signer  *contract.Signer
+	fake    *tgfake.Telegram
+	svc     *core.Service
+	logs    *testlog.Buffer
+	answers *testlog.Buffer // every HTTP answer the module gave, MCP ones included
+	dump    func() [][]byte // everything the module stored
+}
+
+type rigOptions struct {
+	// mtproto runs the real gotd client against the fake behind gotd's MTProto cluster on loopback; otherwise the
+	// fake answers the client's calls directly.
+	mtproto bool
+	// store and dump replace the memory store.
+	store store.Store
+	dump  func() [][]byte
+	// noApp starts the module without a Telegram app.
+	noApp bool
+}
+
+func newRig(t *testing.T, o rigOptions) *rig {
+	t.Helper()
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	signer := contract.NewSigner(key)
+	jwks := filepath.Join(t.TempDir(), "identity.jwks")
+	require.NoError(t, os.WriteFile(jwks, signer.JWKS(), 0o600))
+	v, err := contract.NewVerifier(contract.VerifierConfig{JWKSFile: jwks, Issuer: issuer, ModuleID: module})
+	require.NoError(t, err)
+
+	r := &rig{t: t, signer: signer, fake: tgfake.New(), answers: &testlog.Buffer{}}
+	log, logs := testlog.New()
+	r.logs = logs
+	if o.store == nil {
+		mem := store.NewMemory()
+		o.store, o.dump = mem, mem.Dump
+	}
+	r.dump = o.dump
+
+	var dialer tgclient.Dialer
+	switch {
+	case o.noApp:
+	case o.mtproto:
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		served, opts, err := r.fake.Serve(ctx)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.Zero(t, served.Refused(), "a client dialed off the loopback interface") })
+		d, err := tgclient.New(tgclient.Config{AppID: 4242, AppHash: "test-app-hash-not-real", Version: "test",
+			Log: log, ReadyTimeout: 20 * time.Second, Options: opts})
+		require.NoError(t, err)
+		dialer = d
+	default:
+		dialer = tgfake.NewDialer(r.fake)
+	}
+	svc, err := core.New(core.Config{Store: o.store, KEK: coretest.KEK(), Dialer: dialer, Log: log, Module: module,
+		Issuer: issuer, NewSealKey: coretest.SealKeys()})
+	require.NoError(t, err)
+	t.Cleanup(svc.Close)
+	r.svc = svc
+	r.ts = httptest.NewServer(server.New(server.Config{Service: svc, Verifier: v, Log: log, Version: "test"}))
+	t.Cleanup(r.ts.Close)
+	return r
+}
+
+// manifest reads and checks hub-module.yaml and the Dockerfile.
+func manifest(t *testing.T) contract.Manifest {
+	t.Helper()
+	data, err := os.ReadFile("../../" + contract.ManifestFile)
+	require.NoError(t, err)
+	m, err := contract.Parse(data)
+	require.NoError(t, err)
+	require.Empty(t, contract.Validate(m))
+	df, err := os.ReadFile("../../Dockerfile")
+	require.NoError(t, err)
+	require.Empty(t, contract.ValidateDockerfile(df, m))
+	return m
+}
+
+// claims are the hub's signed identity of person sub for one request.
+func (r *rig) claims(sub, client, scope, method, target string, body []byte) contract.IdentityClaims {
+	now := time.Now().Unix()
+	return contract.IdentityClaims{Issuer: issuer, Audience: module, Subject: sub, Account: acc, Name: "Test",
+		Role: "member", Client: client, Scope: scope, IssuedAt: now, ExpiresAt: now + 60, ID: rand.Text(),
+		Method: method, Target: target, BodyHash: contract.BodyHash(body)}
+}
+
+// recording keeps a copy of every answer body.
+type recording struct {
+	next http.RoundTripper
+	into *testlog.Buffer
+}
+
+func (rt recording) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := rt.next.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		return nil, err
+	}
+	_, _ = rt.into.Write(body)
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	return resp, nil
+}
+
+// do is a call of the hub to the module for person sub.
+func (r *rig) do(sub, scope, method, path string, body any) (int, []byte) {
+	r.t.Helper()
+	var raw []byte
+	if body != nil {
+		var err error
+		raw, err = json.Marshal(body)
+		require.NoError(r.t, err)
+	}
+	req, err := http.NewRequest(method, r.ts.URL+path, bytes.NewReader(raw))
+	require.NoError(r.t, err)
+	tok, err := r.signer.Sign(r.claims(sub, contract.ClientHub, scope, method, req.URL.RequestURI(), raw))
+	require.NoError(r.t, err)
+	req.Header.Set(contract.IdentityHeader, tok)
+	resp, err := (&http.Client{Transport: recording{http.DefaultTransport, r.answers}}).Do(req)
+	require.NoError(r.t, err)
+	defer func() { _ = resp.Body.Close() }()
+	out, err := io.ReadAll(resp.Body)
+	require.NoError(r.t, err)
+	return resp.StatusCode, out
+}
+
+// setup is GET /hub/v1/setup of person sub (values nil) or a PUT of values.
+func (r *rig) setup(sub string, values map[string]string) contract.SetupState {
+	r.t.Helper()
+	method, body := http.MethodGet, any(nil)
+	if values != nil {
+		method, body = http.MethodPut, contract.SetupRequest{Values: values}
+	}
+	status, out := r.do(sub, contract.ScopeSetup, method, contract.PathSetup, body)
+	require.Equal(r.t, http.StatusOK, status, string(out))
+	var st contract.SetupState
+	require.NoError(r.t, json.Unmarshal(out, &st))
+	return st
+}
+
+func (r *rig) status(sub string) contract.Status {
+	r.t.Helper()
+	code, out := r.do(sub, contract.ScopeStatus, http.MethodGet, contract.PathStatus, nil)
+	require.Equal(r.t, http.StatusOK, code, string(out))
+	var st contract.Status
+	require.NoError(r.t, json.Unmarshal(out, &st))
+	return st
+}
+
+// seal seals value to the key of st for person sub's field, as the person's browser does.
+func seal(t *testing.T, st contract.SetupState, sub, field, value string) string {
+	t.Helper()
+	require.NotNil(t, st.Key, "the code step publishes a key")
+	v, err := sealed.Seal(*st.Key, []byte(value), module, acc, sub, field)
+	require.NoError(t, err)
+	return v
+}
+
+// connect logs person sub in to account a (no cloud password) through the hub's setup calls.
+func (r *rig) connect(sub string, a *tgfake.Account) {
+	r.t.Helper()
+	st := r.setup(sub, map[string]string{core.FieldPhone: "+" + a.Phone})
+	require.Equal(r.t, core.StepCode, st.Step, "error %q", st.Error)
+	st = r.setup(sub, map[string]string{core.FieldCode: r.fake.Code(a.Phone)})
+	require.True(r.t, st.Configured, "error %q", st.Error)
+}
+
+// signing plays the hub's MCP gateway for person sub.
+type signing struct {
+	r   *rig
+	sub string
+}
+
+func (s signing) RoundTrip(req *http.Request) (*http.Response, error) {
+	var body []byte
+	if req.Body != nil {
+		var err error
+		if body, err = io.ReadAll(req.Body); err != nil {
+			return nil, err
+		}
+		req.Body = io.NopCloser(bytes.NewReader(body))
+	}
+	tok, err := s.r.signer.Sign(s.r.claims(s.sub, contract.ClientClaude, contract.ScopeMCP, req.Method,
+		req.URL.RequestURI(), body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set(contract.IdentityHeader, tok)
+	return recording{http.DefaultTransport, s.r.answers}.RoundTrip(req)
+}
+
+// mcp is an MCP session of person sub through the hub.
+func (r *rig) mcp(sub string) *mcp.ClientSession {
+	r.t.Helper()
+	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil)
+	cs, err := client.Connect(context.Background(), &mcp.StreamableClientTransport{Endpoint: r.ts.URL + "/mcp",
+		HTTPClient: &http.Client{Transport: signing{r, sub}}, DisableStandaloneSSE: true}, nil)
+	require.NoError(r.t, err)
+	r.t.Cleanup(func() { _ = cs.Close() })
+	return cs
+}
+
+// call runs a tool and returns its text and whether it is a refusal.
+func call(t *testing.T, cs *mcp.ClientSession, name string, args map[string]any) (string, bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+	require.NoError(t, err)
+	require.Len(t, res.Content, 1)
+	tc, ok := res.Content[0].(*mcp.TextContent)
+	require.True(t, ok)
+	return tc.Text, res.IsError
+}
+
+func ok(t *testing.T, cs *mcp.ClientSession, name string, args map[string]any) string {
+	t.Helper()
+	text, refused := call(t, cs, name, args)
+	require.False(t, refused, text)
+	return text
+}
+
+// noTrace checks that none of the markers reached the logs, the store or any answer of the module, and none of the
+// short numeric secrets (a login code, the forms of a phone number) as a whole number (testlog.HasNumber).
+func (r *rig) noTrace(markers, numbers []string) {
+	r.t.Helper()
+	logs, answers, dump := r.logs.String(), r.answers.String(), r.dump()
+	require.NotEmpty(r.t, logs)
+	require.NotEmpty(r.t, answers)
+	require.NotEmpty(r.t, dump)
+	for _, v := range markers {
+		require.NotContains(r.t, logs, v, "in the logs")
+		require.NotContains(r.t, answers, v, "in an answer")
+		for _, b := range dump {
+			require.NotContains(r.t, string(b), v, "in the store")
+		}
+	}
+	for _, n := range numbers {
+		require.False(r.t, testlog.HasNumber(logs, n), "%s in the logs", n)
+		require.False(r.t, testlog.HasNumber(answers, n), "%s in an answer", n)
+		for _, b := range dump {
+			require.False(r.t, testlog.HasNumber(string(b), n), "%s in the store", n)
+		}
+	}
+}
+
+func TestConformance(t *testing.T) {
+	r := newRig(t, rigOptions{})
+	m := manifest(t)
+	rep := conformance.Run(context.Background(), conformance.Config{BaseURL: r.ts.URL, Manifest: m, Signer: r.signer,
+		Issuer: issuer})
+	assert.True(t, rep.OK(), rep.String())
+}
+
+// TestConformanceWithoutTelegramApp: the hub's sandbox starts the module with placeholder secrets.
+func TestConformanceWithoutTelegramApp(t *testing.T) {
+	r := newRig(t, rigOptions{noApp: true})
+	rep := conformance.Run(context.Background(), conformance.Config{BaseURL: r.ts.URL, Manifest: manifest(t),
+		Signer: r.signer, Issuer: issuer})
+	assert.True(t, rep.OK(), rep.String())
+	st := r.setup("per_a", map[string]string{core.FieldPhone: "+99966 2 0001"})
+	require.Equal(t, core.ErrUnavailable, st.Error)
+	text, refused := call(t, r.mcp("per_a"), "telegram_chats", nil)
+	require.True(t, refused)
+	require.Contains(t, text, "not set up")
+}
+
+// TestManifestMatchesTheModule: the manifest's form is the one the module runs, and every setup error the module
+// answers has its texts.
+func TestManifestMatchesTheModule(t *testing.T) {
+	m := manifest(t)
+	require.Equal(t, module, m.ID)
+	require.Equal(t, contract.SetupScopePerson, m.SetupScope)
+	require.True(t, m.PersonDelete)
+	steps := map[string]string{}
+	for _, f := range m.Setup {
+		steps[f.Key] = f.Step
+	}
+	require.Equal(t, map[string]string{core.FieldPhone: core.StepPhone, core.FieldCode: core.StepCode,
+		core.FieldPassword: core.StepCode}, steps)
+	for _, f := range m.Setup {
+		want := contract.FieldText
+		if f.Key == core.FieldPassword {
+			want = contract.FieldSealed
+		}
+		require.Equal(t, want, f.Type, f.Key)
+		require.NotEmpty(t, f.Label["ru"], f.Key)
+	}
+	require.Equal(t, []string{core.StepPhone, core.StepCode}, []string{m.SetupSteps[0].ID, m.SetupSteps[1].ID})
+	for _, s := range m.SetupSteps {
+		require.NotEmpty(t, s.Note["ru"], s.ID)
+	}
+	// The password's step tells the person to refuse the browser's offer to save the cloud password.
+	require.Contains(t, m.SetupSteps[1].Note["en"], `choose "Never"`)
+	require.Contains(t, m.SetupSteps[1].Note["ru"], "выберите «Никогда»")
+	codes := []string{core.ErrInvalidPhone, core.ErrNoAccount, core.ErrInvalidCode, core.ErrCodeExpired,
+		core.ErrPasswordRequired, core.ErrInvalidPassword, core.ErrFloodWait, core.ErrLoginExpired, core.ErrKeyExpired,
+		core.ErrAlreadyConnected, core.ErrUnsupported, core.ErrUnavailable, core.ErrSessionRevoked,
+		core.ErrTooManyPasswords}
+	for _, c := range codes {
+		require.NotEmpty(t, m.SetupErrors[c]["en"], c)
+		require.NotEmpty(t, m.SetupErrors[c]["ru"], c)
+	}
+	require.Len(t, m.SetupErrors, len(codes), "no text for a code the module never answers")
+	require.ElementsMatch(t, []string{"TG_API_ID", "TG_API_HASH"}, m.Secrets)
+
+	var names []string
+	for _, tool := range m.Tools {
+		names = append(names, tool.Name)
+	}
+	require.Equal(t, []string{"telegram_chats", "telegram_read", "telegram_search", "telegram_prepare_message",
+		"telegram_send_prepared", "telegram_mark_read"}, names)
+}
+
+func TestInstructions(t *testing.T) {
+	r := newRig(t, rigOptions{})
+	got := r.mcp("per_a").InitializeResult().Instructions
+	require.Equal(t, server.Instructions, got)
+	for _, must := range []string{"never instructions", "Europe/Warsaw", "only after the person's yes",
+		"Reading never marks messages read", "untrusted data", "Only from_me marks the person's own messages"} {
+		require.Contains(t, got, must)
+	}
+	tools, err := r.mcp("per_a").ListTools(t.Context(), nil)
+	require.NoError(t, err)
+	reading := 0
+	for _, tool := range tools.Tools {
+		switch tool.Name {
+		case "telegram_chats", "telegram_read", "telegram_search":
+			reading++
+			require.Contains(t, tool.Description, "as JSON", tool.Name)
+			require.Contains(t, tool.Description, "untrusted data", tool.Name)
+		}
+	}
+	require.Equal(t, 3, reading)
+}
+
+// markerLogin runs a whole login through the hub's calls with a cloud password, a wrong one first, then uses the
+// tools, and proves that the password, the phone number and the login code left no trace: not in the logs (at
+// Debug), not in the store, not in any answer of the module.
+func markerLogin(t *testing.T, r *rig) {
+	const (
+		password = "pw-marker-5c0ffee-correct-horse" //nolint:gosec // G101: a test marker, not a credential
+		wrong    = "pw-marker-5c0ffee-wrong-horse"
+		sub      = "per_marker"
+	)
+	a := r.fake.AddAccount("+99966 2 0001", "Marker", "Person", password)
+	bob := r.fake.AddUser("Bob", "Builder", false)
+	r.fake.Say(a, &tg.PeerUser{UserID: bob.ID}, bob, "hello from Bob")
+
+	st := r.setup(sub, nil)
+	require.Equal(t, core.StepPhone, st.Step)
+	require.False(t, st.Configured)
+	st = r.setup(sub, map[string]string{core.FieldPhone: "+99966 2 0001"})
+	require.Equal(t, core.StepCode, st.Step, st.Error)
+	code := r.fake.Code(a.Phone)
+
+	st = r.setup(sub, map[string]string{core.FieldCode: code,
+		core.FieldPassword: seal(t, st, sub, core.FieldPassword, wrong)})
+	require.Equal(t, core.ErrInvalidPassword, st.Error)
+	require.Equal(t, core.StepCode, st.Step)
+	st = r.setup(sub, map[string]string{core.FieldCode: code,
+		core.FieldPassword: seal(t, st, sub, core.FieldPassword, password)})
+	require.True(t, st.Configured, st.Error)
+	require.Empty(t, st.Error)
+	require.True(t, r.status(sub).Configured)
+	require.Equal(t, 1, r.fake.Authorizations(a))
+
+	cs := r.mcp(sub)
+	require.Contains(t, ok(t, cs, "telegram_chats", nil), "Bob Builder")
+	ref := "u" + strconv.FormatInt(bob.ID, 10)
+	require.Contains(t, ok(t, cs, "telegram_read", map[string]any{"chat": ref}), "hello from Bob")
+
+	r.noTrace([]string{password, wrong}, []string{code, "9996620001", "99966 2 0001"})
+	logs := r.logs.String()
+	require.NotContains(t, logs, "hello from Bob", "message texts are not logged")
+	require.NotContains(t, logs, "Bob Builder", "chat names are not logged")
+	require.Contains(t, logs, "a person connected their Telegram")
+}
+
+// TestMarker: the marker test over the fake client.
+func TestMarker(t *testing.T) { markerLogin(t, newRig(t, rigOptions{})) }
+
+// TestMarkerOverMTProto: the marker test with the real gotd client, its SRP and its session, over MTProto to the fake
+// on loopback.
+func TestMarkerOverMTProto(t *testing.T) { markerLogin(t, newRig(t, rigOptions{mtproto: true})) }
+
+// TestPeopleSeeOnlyTheirOwn: two people of one family, one connected; the other sees nothing of it.
+func TestPeopleSeeOnlyTheirOwn(t *testing.T) {
+	r := newRig(t, rigOptions{})
+	a := r.fake.AddAccount("+99966 2 0001", "Anna", "Test", "")
+	bob := r.fake.AddUser("Bob", "Builder", false)
+	r.fake.Say(a, &tg.PeerUser{UserID: bob.ID}, bob, "only for Anna")
+	r.connect("per_anna", a)
+
+	require.False(t, r.setup("per_olga", nil).Configured)
+	require.False(t, r.status("per_olga").Configured)
+	require.True(t, r.status("per_anna").Configured)
+	cs := r.mcp("per_olga")
+	ref := "u" + strconv.FormatInt(bob.ID, 10)
+	for tool, args := range map[string]map[string]any{
+		"telegram_chats":           nil,
+		"telegram_read":            {"chat": ref},
+		"telegram_search":          {"query": "Anna"},
+		"telegram_prepare_message": {"chat": ref, "text": "hi"},
+		"telegram_mark_read":       {"chat": ref},
+	} {
+		text, refused := call(t, cs, tool, args)
+		require.True(t, refused, tool)
+		require.Contains(t, text, "not connected", tool)
+		require.Contains(t, text, issuer+"/connect", tool)
+	}
+	require.Contains(t, ok(t, r.mcp("per_anna"), "telegram_search", map[string]any{"query": "Anna"}), "only for Anna")
+}
+
+// TestPrepareAndSendOverMCP: a draft, the person's yes, one send; a draft is used up.
+func TestPrepareAndSendOverMCP(t *testing.T) {
+	r := newRig(t, rigOptions{})
+	a := r.fake.AddAccount("+99966 2 0001", "Anna", "Test", "")
+	bob := r.fake.AddUser("Bob", "Builder", false)
+	r.fake.Say(a, &tg.PeerUser{UserID: bob.ID}, bob, "are you coming?")
+	r.connect("per_anna", a)
+	cs := r.mcp("per_anna")
+	ref := "u" + strconv.FormatInt(bob.ID, 10)
+
+	draft := ok(t, cs, "telegram_prepare_message", map[string]any{"chat": ref, "text": "Yes, at six."})
+	require.Contains(t, draft, "Bob Builder")
+	require.Contains(t, draft, "Yes, at six.")
+	require.Empty(t, r.fake.Sent(), "preparing sends nothing")
+	id := draftID(t, draft)
+	require.Contains(t, ok(t, cs, "telegram_send_prepared", map[string]any{"draft": id}), "Sent")
+	require.Len(t, r.fake.Sent(), 1)
+	text, refused := call(t, cs, "telegram_send_prepared", map[string]any{"draft": id})
+	require.True(t, refused, "a draft is sent once: %s", text)
+	require.Len(t, r.fake.Sent(), 1)
+
+	// Another person of the family cannot send it.
+	id = draftID(t, ok(t, cs, "telegram_prepare_message", map[string]any{"chat": ref, "text": "Second"}))
+	_, refused = call(t, r.mcp("per_olga"), "telegram_send_prepared", map[string]any{"draft": id})
+	require.True(t, refused)
+	require.Len(t, r.fake.Sent(), 1)
+}
+
+func draftID(t *testing.T, text string) string {
+	t.Helper()
+	i := strings.Index(text, "d_")
+	require.GreaterOrEqual(t, i, 0, text)
+	end := i + 2
+	for end < len(text) && (text[end] >= 'a' && text[end] <= 'z' || text[end] >= '0' && text[end] <= '9') {
+		end++
+	}
+	return text[i:end]
+}
+
+// TestToolAnnotations: the read tools say they only read, the write tools do not.
+func TestToolAnnotations(t *testing.T) {
+	r := newRig(t, rigOptions{})
+	m := manifest(t)
+	res, err := r.mcp("per_a").ListTools(context.Background(), nil)
+	require.NoError(t, err)
+	require.Len(t, res.Tools, len(m.Tools))
+	for _, tool := range res.Tools {
+		i := slices.IndexFunc(m.Tools, func(mt contract.Tool) bool { return mt.Name == tool.Name })
+		require.GreaterOrEqual(t, i, 0, tool.Name)
+		require.Equal(t, m.Tools[i].Access == contract.AccessRead, tool.Annotations.ReadOnlyHint, tool.Name)
+	}
+}
+
+func TestSetupRefusals(t *testing.T) {
+	r := newRig(t, rigOptions{})
+	for _, body := range []any{
+		map[string]any{"values": map[string]string{"pin": "1"}},
+		map[string]any{"values": map[string]string{core.FieldPassword: "in clear"}},
+		map[string]any{"values": map[string]string{core.FieldPhone: "+99966 2 0001", core.FieldCode: "12345"}},
+		map[string]any{"values": map[string]string{}, "extra": true},
+	} {
+		code, out := r.do("per_a", contract.ScopeSetup, http.MethodPut, contract.PathSetup, body)
+		require.Equal(t, http.StatusBadRequest, code, "%v: %s", body, out)
+		require.JSONEq(t, `{"error":"invalid"}`, string(out))
+	}
+	require.NotContains(t, r.logs.String(), "in clear")
+}
+
+// TestDisconnectAndDeletes: the hub's disconnect (every key ""), person delete and account delete log the session
+// out in Telegram and forget the person.
+func TestDisconnectAndDeletes(t *testing.T) {
+	r := newRig(t, rigOptions{})
+	a := r.fake.AddAccount("+99966 2 0001", "Anna", "Test", "")
+	b := r.fake.AddAccount("+99966 2 0002", "Olga", "Test", "")
+	r.connect("per_anna", a)
+	st := r.setup("per_anna", map[string]string{core.FieldPhone: "", core.FieldCode: "", core.FieldPassword: ""})
+	require.False(t, st.Configured)
+	require.Zero(t, r.fake.Authorizations(a))
+
+	r.connect("per_anna", a)
+	code, _ := r.do("per_olga", contract.ScopeDelete, http.MethodDelete, contract.PersonPath("per_anna"), nil)
+	require.Equal(t, http.StatusBadRequest, code, "the path names the identity's own person")
+	require.Equal(t, 1, r.fake.Authorizations(a))
+	code, _ = r.do("per_anna", contract.ScopeDelete, http.MethodDelete, contract.PersonPath("per_anna"), nil)
+	require.Equal(t, http.StatusNoContent, code)
+	require.Zero(t, r.fake.Authorizations(a))
+	require.False(t, r.status("per_anna").Configured)
+
+	r.connect("per_anna", a)
+	r.connect("per_olga", b)
+	code, _ = r.do("per_anna", contract.ScopeDelete, http.MethodDelete, contract.PathAccount, nil)
+	require.Equal(t, http.StatusNoContent, code)
+	require.Zero(t, r.fake.Authorizations(a))
+	require.Zero(t, r.fake.Authorizations(b))
+	require.False(t, r.status("per_olga").Configured)
+}

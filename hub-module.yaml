@@ -1,0 +1,146 @@
+# yaml-language-server: $schema=<family-hub checkout>/pkg/contract/schema.json
+# The Family Hub manifest (family-hub docs/CONTRACT.md). Check it with
+#   go -C <family-hub checkout> run ./cmd/hubctl module check <this directory>
+contract: 1
+id: telegram
+name: Telegram
+description: >-
+  Your own Telegram account in your assistant: read your chats, groups and channels, search them, and send a
+  message you prepared and said yes to. Each person connects and sees only their own Telegram.
+version: "1.0.0"
+http:
+  port: 8080
+  health: /healthz
+  mcp: /mcp
+tools:
+  - name: telegram_chats
+    title: Your Telegram chats
+    description: Name, kind, unread count and last message of each chat; filters.
+    access: read
+  - name: telegram_read
+    title: Read a Telegram chat
+    description: A chat's messages; reading does not mark them read.
+    access: read
+  - name: telegram_search
+    title: Search Telegram messages
+    description: In one chat or in all of them.
+    access: read
+  - name: telegram_prepare_message
+    title: Prepare a Telegram message
+    description: A draft into an existing chat; nothing is sent.
+    access: write
+  - name: telegram_send_prepared
+    title: Send a prepared Telegram message
+    description: Sends a draft the person said yes to, once.
+    access: write
+  - name: telegram_mark_read
+    title: Mark a Telegram chat read
+    description: The senders then see the read ticks.
+    access: write
+# Each person of the family connects their own Telegram; nobody sees anyone else's.
+setup_scope: person
+# The module serves DELETE /hub/v1/person/{person}: it logs the person's session out and forgets them.
+person_delete: true
+setup:
+  - key: phone
+    type: text
+    step: phone
+    required: true
+    label:
+      en: Phone number, with + and the country code
+      ru: Номер телефона, с + и кодом страны
+  - key: code
+    type: text
+    step: code
+    required: true
+    label:
+      en: Login code
+      ru: Код входа
+  - key: password
+    type: sealed
+    step: code
+    label:
+      en: Cloud password (if you set one)
+      ru: Облачный пароль (если включён)
+setup_steps:
+  - id: phone
+    note:
+      en: >-
+        Your Telegram session is kept encrypted on this hub's server; its root user can reach it. Telegram may
+        restrict accounts of unofficial apps ("put under observation"). Its terms forbid training AI on Telegram
+        data: switch off "Improve the model for everyone" (ChatGPT) and "Help improve Claude".
+      ru: >-
+        Сессия Telegram хранится зашифрованной на сервере хаба; root сервера может до неё добраться. Telegram
+        может ограничить аккаунт неофициального приложения («под наблюдением»). Обучать ИИ на данных Telegram
+        запрещено: выключите «Improve the model for everyone» (ChatGPT) и «Help improve Claude».
+  - id: code
+    note:
+      en: >-
+        Telegram sent a login code to your Telegram app (the chat "Telegram"), or by SMS or e-mail. If your
+        account has a cloud password (two-step verification), enter it too: it is encrypted in this browser and
+        used once. If the browser offers to save it, choose "Never": it must not be stored anywhere.
+      ru: >-
+        Telegram прислал код входа в приложение Telegram (чат «Telegram»), по SMS или на e-mail. Если у аккаунта
+        есть облачный пароль, введите и его: он шифруется в браузере и используется один раз. Если браузер
+        предложит его сохранить, выберите «Никогда»: пароль нигде не должен храниться.
+setup_errors:
+  invalid_phone:
+    en: Telegram does not accept this number. Type it with + and the country code.
+    ru: Telegram не принимает этот номер. Введите его с + и кодом страны.
+  no_account:
+    en: This number has no Telegram account. Sign up in the Telegram app first.
+    ru: На этот номер нет аккаунта Telegram. Сначала зарегистрируйтесь в приложении Telegram.
+  invalid_code:
+    en: The code is wrong. Check it in the chat "Telegram" and type it again.
+    ru: Неверный код. Проверьте его в чате «Telegram» и введите ещё раз.
+  code_expired:
+    en: The code expired, or was typed wrong too many times. Type your number again for a new one.
+    ru: Код устарел или был введён неверно слишком много раз. Введите номер ещё раз, чтобы получить новый.
+  password_required:
+    en: The code is right. Your account has a cloud password; enter it too.
+    ru: Код верный. У аккаунта есть облачный пароль, введите и его.
+  invalid_password:
+    en: The cloud password is wrong. Type it again.
+    ru: Неверный облачный пароль. Введите его ещё раз.
+  flood_wait:
+    en: Too many tries for now, at Telegram or on this hub. Wait, then try again later.
+    ru: Сейчас слишком много попыток, у Telegram или на этом хабе. Подождите и попробуйте позже.
+  login_expired:
+    en: The login took too long or was interrupted. Start again with your number.
+    ru: Вход занял слишком много времени или прервался. Начните заново с номера.
+  key_expired:
+    en: The form was open too long. Enter the cloud password again.
+    ru: Форма была открыта слишком долго. Введите облачный пароль ещё раз.
+  already_connected:
+    en: Telegram is already connected. Disconnect first to connect another account.
+    ru: Telegram уже подключён. Сначала отключите его, чтобы подключить другой аккаунт.
+  login_unsupported:
+    en: >-
+      Telegram asks for a login this module cannot do (such as setting up a login e-mail). Log in once in the
+      Telegram app, then try again.
+    ru: >-
+      Telegram просит способ входа, который модуль не умеет (например, настроить e-mail для входа). Войдите один
+      раз в приложении Telegram и попробуйте снова.
+  unavailable:
+    en: Telegram cannot be reached from the hub right now, or the hub has no Telegram app set up. Try again later.
+    ru: Telegram сейчас недоступен с хаба, или на хабе не настроено приложение Telegram. Попробуйте позже.
+  session_revoked:
+    en: The session was ended in Telegram (Settings, Devices). Connect again.
+    ru: Сессию завершили в Telegram (Настройки, Устройства). Подключитесь заново.
+  too_many_passwords:
+    en: Too many cloud password tries. Wait an hour, then start again with your number.
+    ru: Слишком много попыток облачного пароля. Подождите час и начните заново с номера.
+storage:
+  database: mongo
+# Documents intent only: the module talks MTProto straight to Telegram's data centers.
+egress:
+  - telegram.org
+  - "*.telegram.org"
+secrets:
+  # The Telegram app of this hub from my.telegram.org (API development tools): its api_id and api_hash.
+  - TG_API_ID
+  - TG_API_HASH
+limits:
+  memory: 256m
+  cpus: 0.5
+  pids: 128
