@@ -83,27 +83,43 @@ func TestInvokeNotRunning(t *testing.T) {
 
 func TestCallTimeout(t *testing.T) {
 	ctx := testCtx(t)
+	const timeout = 50 * time.Millisecond
+	clk := newManualTimers(timeout)
+	silent, slow, answer := make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{})
 	fn := newFakeNet()
 	fn.answer = func(ctx context.Context, fc *fakeConn, in bin.Encoder, out bin.Decoder) error {
 		req, _ := unwrap(in)
 		switch {
 		case req.N == 1 && fc.n == 0:
+			silent <- struct{}{}
 			return fc.block(ctx) // silent
 		case req.N == 2:
-			time.Sleep(100 * time.Millisecond) // slower than the per-call timeout of request 1
+			slow <- struct{}{} // slower than the per-call timeout of request 1
+			<-answer
 		}
 		return echo(in, out)
 	}
 	tc := newTestClient(t, fn, nil, Config{RequestTimeout: time.Hour})
+	tc.clock = clk
 	tc.start(t)
 
-	// The call's own timeout, not Config's hour.
-	n, err := tc.askCall(ctx, 1, Call{Timeout: 50 * time.Millisecond})
+	// The call's own timeout, not Config's hour: its timer is the one the test fires, once the silent connection has
+	// the request.
+	go func() {
+		<-silent
+		clk.fire()
+	}()
+	n, err := tc.askCall(ctx, 1, Call{Timeout: timeout})
 	require.NoError(t, err)
 	require.Equal(t, int64(1), n)
 	require.True(t, closed(fn.conn(0).dead), "taken for dead after the call's timeout")
 
 	// A negative timeout: no deadline at all.
+	go func() {
+		<-slow
+		clk.fire()
+		close(answer)
+	}()
 	n, err = tc.askCall(ctx, 2, Call{Timeout: -1})
 	require.NoError(t, err)
 	require.Equal(t, int64(2), n)

@@ -1093,7 +1093,7 @@ func TestE2ELogin(t *testing.T) {
 		_ = sc.result(ctx, msgID, res)
 		return true
 	})
-	store := &MemoryStore{}
+	store := sharedStore(home, other) // keys both DCs know: the test is the login, not the key exchange
 	c := e2eClient(t, logs, store, Production, home, other)
 	stop := startClient(t, c)
 

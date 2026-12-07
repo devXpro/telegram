@@ -807,7 +807,7 @@ func TestE2EForgottenKey(t *testing.T) {
 	ctx := testCtx(t)
 	logs := &e2eLogs{}
 	srv := newMTServer(t, 2)
-	store := &MemoryStore{}
+	store := sharedStore(srv) // a key the server knows: the one exchange of the test is the regeneration
 	c := e2eClient(t, logs, store, Production, srv)
 	stop := startClient(t, c)
 	_, err := e2eCall(ctx, c, 1)
@@ -830,7 +830,7 @@ func TestE2EForgottenKey(t *testing.T) {
 	_, ok := srv.keyOf(after.DCs[2].KeyID)
 	require.True(t, ok)
 	exchanges, _ := srv.stats()
-	require.Equal(t, 2, exchanges)
+	require.Equal(t, 1, exchanges, "only the new key took an exchange")
 	requireNoSecrets(t, logs, before)
 	requireNoSecrets(t, logs, after)
 }

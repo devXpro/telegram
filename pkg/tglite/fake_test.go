@@ -8,7 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gotd/neo"
 	"github.com/gotd/td/bin"
+	"github.com/gotd/td/clock"
 	"github.com/gotd/td/rpc"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -383,25 +385,63 @@ func (tc *testClient) askCall(ctx context.Context, n int64, call Call) (int64, e
 	return resp.N, err
 }
 
-// eventually waits for cond, failing the test after a few seconds.
+// eventually waits for cond, failing the test after half a minute: a budget for a loaded machine under -race, which
+// costs nothing when cond comes true.
 func eventually(t *testing.T, cond func() bool, msg string) {
 	t.Helper()
-	require.Eventually(t, cond, 5*time.Second, 5*time.Millisecond, msg)
+	require.Eventually(t, cond, waitBudget, 5*time.Millisecond, msg)
 }
 
-// closed reports whether ch is closed, waiting for it a few seconds.
+// closed reports whether ch is closed, waiting for it up to half a minute.
 func closed(ch <-chan struct{}) bool {
 	select {
 	case <-ch:
 		return true
-	case <-time.After(5 * time.Second):
+	case <-time.After(waitBudget):
 		return false
 	}
 }
 
+// waitBudget bounds a wait for something that does happen; only a broken test waits it out.
+const waitBudget = 30 * time.Second
+
+// testCtx is a test's context: two minutes, or less when the test binary's deadline is nearer. The e2e tests run key
+// exchanges, safe-prime checks and SRP under -race, which take seconds on a loaded machine; the budget is for a test
+// that hangs, never a pace any test must keep.
 func testCtx(t *testing.T) context.Context {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	budget := 2 * time.Minute
+	if dl, ok := t.Deadline(); ok {
+		budget = min(budget, time.Until(dl)-5*time.Second)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	t.Cleanup(cancel)
 	return ctx
 }
+
+// manualTimers is a clock whose timers of one duration fire only when the test says so (fire); every other timer, the
+// tickers and Now are the system's. A test gives a request that duration as its deadline and fires it once the server
+// has the request, so the deadline passes when the test means it to and never under load by accident: a repeat on a
+// new connection, made after the fire, has a deadline that never passes.
+type manualTimers struct {
+	d   time.Duration
+	sim *neo.Time
+}
+
+func newManualTimers(d time.Duration) *manualTimers {
+	return &manualTimers{d: d, sim: neo.NewTime(time.Now())}
+}
+
+func (m *manualTimers) Now() time.Time { return clock.System.Now() }
+
+func (m *manualTimers) Ticker(d time.Duration) clock.Ticker { return clock.System.Ticker(d) }
+
+func (m *manualTimers) Timer(d time.Duration) clock.Timer {
+	if d == m.d {
+		return m.sim.Timer(d)
+	}
+	return clock.System.Timer(d)
+}
+
+// fire makes every manual timer made so far pass.
+func (m *manualTimers) fire() { m.sim.Travel(m.d) }

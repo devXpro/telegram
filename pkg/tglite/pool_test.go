@@ -505,21 +505,32 @@ func TestReinitOnce(t *testing.T) {
 
 func TestRequestTimeout(t *testing.T) {
 	ctx := testCtx(t)
+	const timeout = 50 * time.Millisecond
+	clk := newManualTimers(timeout)
+	silent, slow, answer := make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{})
 	fn := newFakeNet()
 	fn.answer = func(ctx context.Context, fc *fakeConn, in bin.Encoder, out bin.Decoder) error {
 		req, _ := unwrap(in)
 		switch {
 		case fc.n == 0:
+			silent <- struct{}{}
 			return fc.block(ctx) // a connection that went silent
 		case req.N == 4:
-			time.Sleep(150 * time.Millisecond) // slower than RequestTimeout
+			slow <- struct{}{} // slower than the deadline: it passes while the request waits
+			<-answer
 		}
 		return echo(in, out)
 	}
-	tc := newTestClient(t, fn, nil, Config{RequestTimeout: 50 * time.Millisecond})
+	tc := newTestClient(t, fn, nil, Config{RequestTimeout: timeout})
+	tc.clock = clk
 	tc.start(t)
 
-	// No answer in time: the connection is taken for dead, closed, and the request goes out on a new one.
+	// No answer in time: the connection is taken for dead, closed, and the request goes out on a new one. The
+	// deadline passes once the silent connection has the request; the repeat's never does, however slow the machine.
+	go func() {
+		<-silent
+		clk.fire()
+	}()
 	n, err := tc.ask(ctx, 3)
 	require.NoError(t, err)
 	require.Equal(t, int64(3), n)
@@ -529,7 +540,12 @@ func TestRequestTimeout(t *testing.T) {
 	require.Equal(t, int64(1), tc.Stats().Retries)
 	require.Contains(t, tc.logs.String(), "no answer in time, reconnecting")
 
-	// A request that may run once has no deadline: it waits for its answer.
+	// A request that may run once has no deadline: it waits for its answer, here past the deadline's time.
+	go func() {
+		<-slow
+		clk.fire()
+		close(answer)
+	}()
 	n, err = tc.askCall(ctx, 4, Call{Once: true})
 	require.NoError(t, err)
 	require.Equal(t, int64(4), n)

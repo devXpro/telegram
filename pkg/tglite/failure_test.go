@@ -66,18 +66,31 @@ func TestFailureSilentServer(t *testing.T) {
 	ctx := testCtx(t)
 	logs := &e2eLogs{}
 	srv := newMTServer(t, 2)
+	swallowed := make(chan struct{}, 3)
 	srv.setHook(func(_ context.Context, _ *srvConn, _ int64, method string) bool {
-		return method == "test" // swallowed: never answered
+		if method != "test" {
+			return false
+		}
+		swallowed <- struct{}{}
+		return true // never answered
 	})
 	c := e2eClient(t, logs, sharedStore(srv), Production, srv)
+	const timeout = 100 * time.Millisecond
+	clk := newManualTimers(timeout)
+	c.clock = clk
 	startClient(t, c)
 
-	start := time.Now()
+	// Each attempt's deadline passes once the server has swallowed its request.
+	go func() {
+		for range 3 {
+			<-swallowed
+			clk.fire()
+		}
+	}()
 	var resp testResp
-	err := c.InvokeRaw(ctx, Call{Timeout: 100 * time.Millisecond}, &testReq{N: 1}, &resp)
+	err := c.InvokeRaw(ctx, Call{Timeout: timeout}, &testReq{N: 1}, &resp)
 	require.ErrorIs(t, err, ErrUnavailable)
 	require.ErrorIs(t, err, errTimeout)
-	require.Less(t, time.Since(start), 10*time.Second)
 	// Each attempt on a new connection, the silent one closed.
 	_, reqs := srv.stats()
 	require.Equal(t, []int64{1, 1, 1}, reqs)
@@ -116,6 +129,7 @@ func TestFailureGarbagePacket(t *testing.T) {
 	logs := &e2eLogs{}
 	srv := newMTServer(t, 2)
 	var sent atomic.Bool
+	garbled := make(chan struct{}, 1)
 	srv.setHook(func(ctx context.Context, sc *srvConn, _ int64, method string) bool {
 		if method != "test" || sent.Swap(true) {
 			return false
@@ -125,15 +139,24 @@ func TestFailureGarbagePacket(t *testing.T) {
 		copy(garbage, sc.key.key.ID[:])
 		_, _ = rand.Read(garbage[8:])
 		_ = sc.conn.Send(ctx, &bin.Buffer{Buf: garbage})
+		garbled <- struct{}{}
 		return true
 	})
 	c := e2eClient(t, logs, sharedStore(srv), Production, srv)
+	const timeout = 500 * time.Millisecond
+	clk := newManualTimers(timeout)
+	c.clock = clk
 	startClient(t, c)
 
 	// mtproto stops reading the connection only at the next packet, so the request hears nothing: its deadline
-	// takes the connection for dead, and it goes again on a new one.
+	// (passed once the garbage went out) takes the connection for dead, and it goes again on a new one, whose deadline
+	// never passes.
+	go func() {
+		<-garbled
+		clk.fire()
+	}()
 	var resp testResp
-	err := c.InvokeRaw(ctx, Call{Timeout: 500 * time.Millisecond}, &testReq{N: 1}, &resp)
+	err := c.InvokeRaw(ctx, Call{Timeout: timeout}, &testReq{N: 1}, &resp)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), resp.N)
 	require.Equal(t, int64(2), c.Stats().Connects)
