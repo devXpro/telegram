@@ -1,0 +1,833 @@
+package tglitetest
+
+import (
+	"bytes"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/url"
+	"path"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/gotd/td/tgerr"
+
+	"github.com/devXpro/telegram/pkg/tglite"
+	"github.com/devXpro/telegram/pkg/tl"
+)
+
+func itoa(n int) string { return strconv.Itoa(n) }
+
+var errUnauthorized = tgerr.New(401, "AUTH_KEY_UNREGISTERED")
+
+// errUnknownMethod is a method the fake does not answer: a test's gap, kept as a fault.
+var errUnknownMethod = errors.New("the fake does not answer this method")
+
+// handle answers one request of key, received on dc.
+func (t *Telegram) handle(key *authKey, dc int, req *tl.Object) (tl.Value, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	name := req.Name
+	t.calls = append(t.calls, name)
+	if errs := t.fails[name]; len(errs) > 0 {
+		t.fails[name] = errs[1:]
+		return nil, errs[0]
+	}
+	switch name {
+	case "help.getConfig":
+		return t.config(dc), nil
+	case "auth.sendCode":
+		return t.sendCode(key, dc, req)
+	case "auth.signIn":
+		return t.signIn(key, req)
+	case "account.getPassword":
+		return t.getPassword(key), nil
+	case "auth.checkPassword":
+		return t.checkPassword(key, req)
+	case "auth.logOut":
+		return t.logOut(key)
+	case "auth.exportAuthorization":
+		return t.exportAuthorization(key, req)
+	case "auth.importAuthorization":
+		return t.importAuthorization(key, dc, req)
+	case "upload.saveFilePart":
+		return t.savePart(req, false)
+	case "upload.saveBigFilePart":
+		return t.savePart(req, true)
+	}
+	a := t.accountOf(key)
+	if a == nil {
+		return nil, errUnauthorized
+	}
+	switch name {
+	case "users.getUsers":
+		return t.getUsers(a, req), nil
+	case "messages.getDialogs":
+		return t.getDialogs(a, req), nil
+	case "messages.getHistory":
+		return t.getHistory(a, req)
+	case "messages.search":
+		return t.search(a, req)
+	case "messages.searchGlobal":
+		return t.searchGlobal(a, req), nil
+	case "messages.getMessages":
+		return t.getMessages(a, req), nil
+	case "channels.getMessages":
+		return t.getChannelMessages(a, req)
+	case "messages.sendMessage":
+		return t.send(a, req, false)
+	case "messages.sendMedia":
+		return t.send(a, req, true)
+	case "messages.readHistory":
+		return t.readHistory(a, req)
+	case "channels.readHistory":
+		return t.readChannel(a, req)
+	case "upload.getFile":
+		return t.getFile(dc, req)
+	}
+	return nil, fmt.Errorf("%w: %s", errUnknownMethod, name)
+}
+
+func (t *Telegram) accountOf(k *authKey) *Account {
+	if k == nil || k.user == 0 {
+		return nil
+	}
+	for _, a := range t.accounts {
+		if a.User.ID == k.user {
+			return a
+		}
+	}
+	return nil
+}
+
+func (t *Telegram) config(dc int) *tl.Object {
+	opts := make([]*tl.Object, 0, len(DCs))
+	for _, o := range t.dcOptions() {
+		opts = append(opts, tl.Obj("dcOption", tl.F("id", o.ID), tl.F("ip_address", o.IP), tl.F("port", o.Port),
+			tl.F("static", true)))
+	}
+	return Object("config", tl.F("date", int(time.Now().Unix())), tl.F("expires", int(time.Now().Add(time.Hour).Unix())),
+		tl.F("test_mode", false), tl.F("this_dc", dc), tl.F("dc_options", opts))
+}
+
+// ---- login ----
+
+func (t *Telegram) sendCode(key *authKey, dc int, req *tl.Object) (tl.Value, error) {
+	if intOf(req, "api_id") <= 0 || strOf(req, "api_hash") == "" {
+		return nil, tgerr.New(400, "API_ID_INVALID")
+	}
+	phone := digits(strOf(req, "phone_number"))
+	a := t.accounts[phone]
+	switch {
+	case a == nil && !t.noSignup[phone]:
+		return nil, tgerr.New(400, "PHONE_NUMBER_INVALID")
+	case a != nil && a.DC != dc:
+		return nil, tgerr.New(303, "PHONE_MIGRATE_"+itoa(a.DC))
+	}
+	code := fmt.Sprintf("%05d", randInt64()%100000)
+	typ := Object("auth.sentCodeTypeApp", tl.F("length", 5))
+	if a != nil {
+		switch a.CodeType {
+		case "email":
+			typ = Object("auth.sentCodeTypeEmailCode", tl.F("email_pattern", "t***@example.org"), tl.F("length", 5))
+		case "setup_email":
+			typ = Object("auth.sentCodeTypeSetUpEmailRequired")
+		case "sms_word":
+			code = "Synthetic Word"
+			typ = Object("auth.sentCodeTypeSmsWord")
+		}
+	}
+	hash := hex.EncodeToString(randBytes(8))
+	t.logins[hash] = &login{phone: phone, code: code, key: key.key.IntID()}
+	t.codes[phone] = code
+	return Object("auth.sentCode", tl.F("type", typ), tl.F("phone_code_hash", hash)), nil
+}
+
+func (t *Telegram) signIn(key *authKey, req *tl.Object) (tl.Value, error) {
+	hash := strOf(req, "phone_code_hash")
+	l := t.logins[hash]
+	if l == nil || l.expired || l.key != key.key.IntID() {
+		// A code is bound to the auth key that asked for it.
+		return nil, tgerr.New(400, "PHONE_CODE_EXPIRED")
+	}
+	if digits(strOf(req, "phone_number")) != l.phone {
+		return nil, tgerr.New(400, "PHONE_NUMBER_INVALID")
+	}
+	a := t.accounts[l.phone]
+	code := strOf(req, "phone_code")
+	if v := objOf(req, "email_verification"); v != nil {
+		if !v.Is("emailVerificationCode") || a == nil || a.CodeType != "email" {
+			return nil, tgerr.New(400, "EMAIL_CODE_INVALID")
+		}
+		code = strOf(v, "code")
+	} else if a != nil && a.CodeType == "email" {
+		return nil, tgerr.New(400, "PHONE_CODE_INVALID")
+	}
+	switch {
+	case code == "":
+		return nil, tgerr.New(400, "PHONE_CODE_EMPTY")
+	case code != l.code:
+		return nil, tgerr.New(400, "PHONE_CODE_INVALID")
+	}
+	delete(t.logins, hash)
+	if a == nil {
+		return Object("auth.authorizationSignUpRequired"), nil
+	}
+	if a.password != nil {
+		key.waitPwd = a
+		return nil, tgerr.New(401, "SESSION_PASSWORD_NEEDED")
+	}
+	key.user, key.imported = a.User.ID, false
+	return Object("auth.authorization", tl.F("user", t.userObject(a, a.User))), nil
+}
+
+func (t *Telegram) getPassword(key *authKey) tl.Value {
+	a := key.waitPwd
+	if a == nil {
+		a = t.accountOf(key)
+	}
+	p := Object("account.password", tl.F("new_algo", Object("passwordKdfAlgoUnknown")),
+		tl.F("new_secure_algo", Object("securePasswordKdfAlgoUnknown")), tl.F("secure_random", randBytes(256)))
+	if a != nil && a.password != nil {
+		c := a.password.challenge()
+		key.srp = c
+		p.Fields = append(p.Fields, tl.F("has_password", true), tl.F("current_algo", a.password.algo()),
+			tl.F("srp_B", c.gb), tl.F("srp_id", c.id))
+	}
+	return p
+}
+
+func (t *Telegram) checkPassword(key *authKey, req *tl.Object) (tl.Value, error) {
+	a := key.waitPwd
+	if a == nil || a.password == nil {
+		return nil, tgerr.New(400, "PASSWORD_HASH_INVALID")
+	}
+	in := objOf(req, "password")
+	if !in.Is("inputCheckPasswordSRP") || key.srp == nil || longOf(in, "srp_id") != key.srp.id {
+		return nil, tgerr.New(400, "SRP_ID_INVALID")
+	}
+	if !a.password.check(key.srp, bytesOf(in, "A"), bytesOf(in, "M1")) {
+		key.srp = nil
+		return nil, tgerr.New(400, "PASSWORD_HASH_INVALID")
+	}
+	key.waitPwd, key.srp, key.user, key.imported = nil, nil, a.User.ID, false
+	return Object("auth.authorization", tl.F("user", t.userObject(a, a.User))), nil
+}
+
+func (t *Telegram) logOut(key *authKey) (tl.Value, error) {
+	if key.user == 0 {
+		return nil, errUnauthorized
+	}
+	id := key.key.IntID()
+	key.user = 0
+	for _, k := range t.keys {
+		if k.imported && k.from == id {
+			k.user = 0
+		}
+	}
+	return Object("auth.loggedOut"), nil
+}
+
+func (t *Telegram) exportAuthorization(key *authKey, req *tl.Object) (tl.Value, error) {
+	if key.user == 0 {
+		return nil, errUnauthorized
+	}
+	dc := intOf(req, "dc_id")
+	if !slices.Contains(DCs, dc) {
+		return nil, tgerr.New(400, "DC_ID_INVALID")
+	}
+	id := randInt64()
+	from := key.key.IntID()
+	if key.imported {
+		from = key.from
+	}
+	e := &export{user: key.user, dc: dc, from: from, data: randBytes(32)}
+	t.exports[id] = e
+	return Object("auth.exportedAuthorization", tl.F("id", id), tl.F("bytes", e.data)), nil
+}
+
+func (t *Telegram) importAuthorization(key *authKey, dc int, req *tl.Object) (tl.Value, error) {
+	id := longOf(req, "id")
+	e := t.exports[id]
+	if e == nil || e.dc != dc || !bytes.Equal(e.data, bytesOf(req, "bytes")) {
+		return nil, tgerr.New(400, "AUTH_BYTES_INVALID")
+	}
+	delete(t.exports, id)
+	key.user, key.imported, key.from = e.user, true, e.from
+	for _, a := range t.accounts {
+		if a.User.ID == e.user {
+			return Object("auth.authorization", tl.F("user", t.userObject(a, a.User))), nil
+		}
+	}
+	return nil, tgerr.New(400, "AUTH_BYTES_INVALID")
+}
+
+// ---- objects as an account sees them ----
+
+func (t *Telegram) userObject(a *Account, u *User) *tl.Object {
+	o := tl.Obj("user", tl.F("id", u.ID), tl.F("access_hash", u.AccessHash), tl.F("first_name", u.FirstName))
+	if u.LastName != "" {
+		o.Fields = append(o.Fields, tl.F("last_name", u.LastName))
+	}
+	if u.Username != "" {
+		o.Fields = append(o.Fields, tl.F("username", u.Username))
+	}
+	if u.Bot {
+		o.Fields = append(o.Fields, tl.F("bot", true), tl.F("bot_info_version", 1))
+	}
+	if u.Deleted {
+		o.Fields = append(o.Fields, tl.F("deleted", true))
+	}
+	if u.ID == a.User.ID {
+		o.Fields = append(o.Fields, tl.F("self", true), tl.F("phone", u.Phone))
+	}
+	return o
+}
+
+func chatObject(c *Chat) *tl.Object {
+	if c.Kind == tglite.PeerChat {
+		o := Object("chat", tl.F("id", c.ID), tl.F("title", c.Title), tl.F("participants_count", 3),
+			tl.F("version", 1))
+		if c.NoForwards {
+			o.Fields = append(o.Fields, tl.F("noforwards", true))
+		}
+		return o
+	}
+	o := Object("channel", tl.F("id", c.ID), tl.F("access_hash", c.AccessHash), tl.F("title", c.Title))
+	if c.Broadcast {
+		o.Fields = append(o.Fields, tl.F("broadcast", true))
+	} else {
+		o.Fields = append(o.Fields, tl.F("megagroup", true))
+	}
+	if c.Creator {
+		o.Fields = append(o.Fields, tl.F("creator", true),
+			tl.F("admin_rights", tl.Obj("chatAdminRights", tl.F("post_messages", true))))
+	}
+	if c.NoForwards {
+		o.Fields = append(o.Fields, tl.F("noforwards", true))
+	}
+	return o
+}
+
+// entities are the users and chats of peers, as account a sees them.
+func (t *Telegram) entities(a *Account, peers []tglite.Peer) (users, chats []*tl.Object) {
+	seen := map[tglite.Peer]bool{}
+	users, chats = []*tl.Object{}, []*tl.Object{}
+	for _, p := range peers {
+		p = p.Key()
+		if p.IsZero() || seen[p] {
+			continue
+		}
+		seen[p] = true
+		switch p.Kind {
+		case tglite.PeerUser:
+			if u, ok := t.users[p.ID]; ok {
+				users = append(users, t.userObject(a, u))
+			}
+		case tglite.PeerChat:
+			if c, ok := t.chats[p.ID]; ok {
+				chats = append(chats, chatObject(c))
+			}
+		case tglite.PeerChannel:
+			if c, ok := t.channels[p.ID]; ok {
+				chats = append(chats, chatObject(c))
+			}
+		}
+	}
+	return users, chats
+}
+
+func messagePeers(ms []*message) []tglite.Peer {
+	var ps []tglite.Peer
+	for _, m := range ms {
+		ps = append(ps, m.peer)
+		if m.from != nil {
+			ps = append(ps, *m.from)
+		}
+	}
+	return ps
+}
+
+func (t *Telegram) messageObject(m *message) *tl.Object {
+	if m.action != nil {
+		o := tl.Obj("messageService", tl.F("id", m.id), tl.F("peer_id", peerObject(m.peer)), tl.F("date", m.date),
+			tl.F("action", m.action))
+		if m.out {
+			o.Fields = append(o.Fields, tl.F("out", true))
+		}
+		if m.from != nil {
+			o.Fields = append(o.Fields, tl.F("from_id", peerObject(*m.from)))
+		}
+		return o
+	}
+	o := tl.Obj("message", tl.F("id", m.id), tl.F("peer_id", peerObject(m.peer)), tl.F("date", m.date),
+		tl.F("message", m.text))
+	if m.out {
+		o.Fields = append(o.Fields, tl.F("out", true))
+	}
+	if m.post {
+		o.Fields = append(o.Fields, tl.F("post", true))
+	}
+	if m.noForwards {
+		o.Fields = append(o.Fields, tl.F("noforwards", true))
+	}
+	if m.from != nil {
+		o.Fields = append(o.Fields, tl.F("from_id", peerObject(*m.from)))
+	}
+	if m.replyTo != 0 {
+		o.Fields = append(o.Fields, tl.F("reply_to", tl.Obj("messageReplyHeader", tl.F("reply_to_msg_id", m.replyTo))))
+	}
+	if m.fwdName != "" {
+		o.Fields = append(o.Fields, tl.F("fwd_from", tl.Obj("messageFwdHeader", tl.F("from_name", m.fwdName),
+			tl.F("date", m.date))))
+	}
+	switch {
+	case m.file != nil:
+		o.Fields = append(o.Fields, tl.F("media", m.file.media(m.fileFlags)))
+	case m.media != nil:
+		o.Fields = append(o.Fields, tl.F("media", m.media))
+	}
+	return o
+}
+
+func (t *Telegram) messageObjects(ms []*message) []*tl.Object {
+	out := make([]*tl.Object, 0, len(ms))
+	for _, m := range ms {
+		out = append(out, t.messageObject(m))
+	}
+	return out
+}
+
+// ---- peers ----
+
+// inputKey is the dialog key an input peer names, checking its access hash; ok is false for an unknown peer.
+func (t *Telegram) inputKey(a *Account, in *tl.Object) (tglite.Peer, bool) {
+	switch in.Name {
+	case "inputPeerSelf":
+		return a.Peer(), true
+	case "inputPeerUser":
+		id := longOf(in, "user_id")
+		u, ok := t.users[id]
+		return tglite.Peer{Kind: tglite.PeerUser, ID: id}, ok && u.AccessHash == longOf(in, "access_hash")
+	case "inputPeerChat":
+		id := longOf(in, "chat_id")
+		_, ok := t.chats[id]
+		return tglite.Peer{Kind: tglite.PeerChat, ID: id}, ok
+	case "inputPeerChannel", "inputChannel":
+		id := longOf(in, "channel_id")
+		c, ok := t.channels[id]
+		return tglite.Peer{Kind: tglite.PeerChannel, ID: id}, ok && c.AccessHash == longOf(in, "access_hash")
+	case "inputPeerUserFromMessage":
+		id := longOf(in, "user_id")
+		_, ok := t.users[id]
+		return tglite.Peer{Kind: tglite.PeerUser, ID: id}, ok
+	case "inputPeerChannelFromMessage", "inputChannelFromMessage":
+		id := longOf(in, "channel_id")
+		_, ok := t.channels[id]
+		return tglite.Peer{Kind: tglite.PeerChannel, ID: id}, ok
+	}
+	return tglite.Peer{}, false
+}
+
+func (t *Telegram) dialogOf(a *Account, in *tl.Object) (*dialog, error) {
+	k, ok := t.inputKey(a, in)
+	if !ok {
+		if k.Kind == tglite.PeerChannel {
+			return nil, tgerr.New(400, "CHANNEL_INVALID")
+		}
+		return nil, tgerr.New(400, "PEER_ID_INVALID")
+	}
+	d, ok := a.dialogs[k]
+	if !ok {
+		return nil, tgerr.New(400, "PEER_ID_INVALID")
+	}
+	return d, nil
+}
+
+// ---- reading ----
+
+// sorted is a's dialogs as Telegram lists them: pinned first, then by their last message, newest first.
+func (a *Account) sorted() []*dialog {
+	ds := make([]*dialog, 0, len(a.dialogs))
+	for _, d := range a.dialogs {
+		if d.top() != nil {
+			ds = append(ds, d)
+		}
+	}
+	slices.SortFunc(ds, func(x, y *dialog) int {
+		switch {
+		case x.pinned != y.pinned:
+			if x.pinned {
+				return -1
+			}
+			return 1
+		case x.top().date != y.top().date:
+			return y.top().date - x.top().date
+		}
+		return y.top().id - x.top().id
+	})
+	return ds
+}
+
+func (t *Telegram) getDialogs(a *Account, req *tl.Object) tl.Value {
+	ds := a.sorted()
+	if intOf(req, "folder_id") != 0 {
+		ds = nil // nothing is archived in the fake
+	}
+	start := 0
+	if k, ok := t.inputKey(a, objOf(req, "offset_peer")); ok {
+		for i, d := range ds {
+			if d.peer == k {
+				start = i + 1
+			}
+		}
+	}
+	limit := intOf(req, "limit")
+	if limit <= 0 {
+		limit = 100
+	}
+	end := min(start+limit, len(ds))
+	start = min(start, end)
+	page := ds[start:end]
+	dialogs := make([]*tl.Object, 0, len(page))
+	tops := make([]*message, 0, len(page))
+	var peers []tglite.Peer
+	for _, d := range page {
+		top := d.top()
+		o := Object("dialog", tl.F("peer", peerObject(d.peer)), tl.F("top_message", top.id),
+			tl.F("read_inbox_max_id", d.readIn), tl.F("read_outbox_max_id", top.id), tl.F("unread_count", d.unread()))
+		if d.pinned {
+			o.Fields = append(o.Fields, tl.F("pinned", true))
+		}
+		dialogs = append(dialogs, o)
+		tops = append(tops, top)
+		peers = append(peers, d.peer)
+	}
+	users, chats := t.entities(a, append(peers, messagePeers(tops)...))
+	fields := []tl.Field{tl.F("dialogs", dialogs), tl.F("messages", t.messageObjects(tops)), tl.F("chats", chats),
+		tl.F("users", users)}
+	if start == 0 && end == len(ds) {
+		return tl.Obj("messages.dialogs", fields...)
+	}
+	return tl.Obj("messages.dialogsSlice", append(fields, tl.F("count", len(ds)))...)
+}
+
+// page is the messages of ms, newest first, below offsetID (0: from the newest), matching keep, at most limit.
+func page(ms []*message, offsetID, limit int, keep func(*message) bool) []*message {
+	if limit <= 0 {
+		limit = 20
+	}
+	var out []*message
+	for i := len(ms) - 1; i >= 0 && len(out) < limit; i-- {
+		m := ms[i]
+		if offsetID > 0 && m.id >= offsetID {
+			continue
+		}
+		if keep == nil || keep(m) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func (t *Telegram) messagesResult(a *Account, d *dialog, ms []*message, total int) tl.Value {
+	users, chats := t.entities(a, append([]tglite.Peer{d.peer}, messagePeers(ms)...))
+	fields := []tl.Field{tl.F("messages", t.messageObjects(ms)), tl.F("topics", []*tl.Object{}), tl.F("chats", chats),
+		tl.F("users", users)}
+	switch {
+	case d.peer.Kind == tglite.PeerChannel:
+		return tl.Obj("messages.channelMessages", append(fields, tl.F("pts", 1), tl.F("count", total))...)
+	case len(ms) == total:
+		return tl.Obj("messages.messages", fields...)
+	}
+	return tl.Obj("messages.messagesSlice", append(fields, tl.F("count", total))...)
+}
+
+func (t *Telegram) getHistory(a *Account, req *tl.Object) (tl.Value, error) {
+	d, err := t.dialogOf(a, objOf(req, "peer"))
+	if err != nil {
+		return nil, err
+	}
+	ms := page(d.messages, intOf(req, "offset_id"), intOf(req, "limit"), nil)
+	return t.messagesResult(a, d, ms, len(d.messages)), nil
+}
+
+func matches(q string) func(*message) bool {
+	q = strings.ToLower(q)
+	return func(m *message) bool { return q != "" && strings.Contains(strings.ToLower(m.text), q) }
+}
+
+func (t *Telegram) search(a *Account, req *tl.Object) (tl.Value, error) {
+	d, err := t.dialogOf(a, objOf(req, "peer"))
+	if err != nil {
+		return nil, err
+	}
+	keep := matches(strOf(req, "q"))
+	total := 0
+	for _, m := range d.messages {
+		if keep(m) {
+			total++
+		}
+	}
+	ms := page(d.messages, intOf(req, "offset_id"), intOf(req, "limit"), keep)
+	return t.messagesResult(a, d, ms, total), nil
+}
+
+func (t *Telegram) searchGlobal(a *Account, req *tl.Object) tl.Value {
+	keep := matches(strOf(req, "q"))
+	var all []*message
+	for _, d := range a.dialogs {
+		for _, m := range d.messages {
+			if keep(m) {
+				all = append(all, m)
+			}
+		}
+	}
+	slices.SortFunc(all, func(x, y *message) int {
+		if x.date != y.date {
+			return y.date - x.date
+		}
+		return y.id - x.id
+	})
+	limit := intOf(req, "limit")
+	if limit <= 0 {
+		limit = 20
+	}
+	ms := all[:min(limit, len(all))]
+	users, chats := t.entities(a, messagePeers(ms))
+	return tl.Obj("messages.messagesSlice", tl.F("count", len(all)), tl.F("messages", t.messageObjects(ms)),
+		tl.F("topics", []*tl.Object{}), tl.F("chats", chats), tl.F("users", users))
+}
+
+// byID finds account a's messages by id in the dialogs keep accepts; a missing one is messageEmpty.
+func (t *Telegram) byID(a *Account, ids []*tl.Object, keep func(*dialog) bool) ([]*tl.Object, []*message) {
+	var (
+		out   []*tl.Object
+		found []*message
+	)
+	for _, in := range ids {
+		id := intOf(in, "id")
+		var hit *message
+		for _, d := range a.dialogs {
+			if !keep(d) {
+				continue
+			}
+			for _, m := range d.messages {
+				if m.id == id {
+					hit = m
+				}
+			}
+		}
+		if hit == nil {
+			out = append(out, tl.Obj("messageEmpty", tl.F("id", id)))
+			continue
+		}
+		out = append(out, t.messageObject(hit))
+		found = append(found, hit)
+	}
+	return out, found
+}
+
+func (t *Telegram) getMessages(a *Account, req *tl.Object) tl.Value {
+	msgs, found := t.byID(a, objsOf(req, "id"), func(d *dialog) bool { return d.peer.Kind != tglite.PeerChannel })
+	users, chats := t.entities(a, messagePeers(found))
+	return tl.Obj("messages.messages", tl.F("messages", msgs), tl.F("topics", []*tl.Object{}), tl.F("chats", chats),
+		tl.F("users", users))
+}
+
+func (t *Telegram) getChannelMessages(a *Account, req *tl.Object) (tl.Value, error) {
+	d, err := t.dialogOf(a, objOf(req, "channel"))
+	if err != nil {
+		return nil, err
+	}
+	msgs, found := t.byID(a, objsOf(req, "id"), func(x *dialog) bool { return x == d })
+	users, chats := t.entities(a, append([]tglite.Peer{d.peer}, messagePeers(found)...))
+	return tl.Obj("messages.channelMessages", tl.F("pts", 1), tl.F("count", len(msgs)), tl.F("messages", msgs),
+		tl.F("topics", []*tl.Object{}), tl.F("chats", chats), tl.F("users", users)), nil
+}
+
+func (d *dialog) markRead(maxID int) {
+	top := d.top()
+	if top == nil {
+		return
+	}
+	if maxID <= 0 || maxID > top.id {
+		maxID = top.id
+	}
+	d.readIn = max(d.readIn, maxID)
+}
+
+func (t *Telegram) readHistory(a *Account, req *tl.Object) (tl.Value, error) {
+	in := objOf(req, "peer")
+	if in.Is("inputPeerChannel") {
+		return nil, tgerr.New(400, "PEER_ID_INVALID")
+	}
+	d, err := t.dialogOf(a, in)
+	if err != nil {
+		return nil, err
+	}
+	d.markRead(intOf(req, "max_id"))
+	return tl.Obj("messages.affectedMessages", tl.F("pts", 1), tl.F("pts_count", 1)), nil
+}
+
+func (t *Telegram) readChannel(a *Account, req *tl.Object) (tl.Value, error) {
+	d, err := t.dialogOf(a, objOf(req, "channel"))
+	if err != nil {
+		return nil, err
+	}
+	d.markRead(intOf(req, "max_id"))
+	return true, nil
+}
+
+func (t *Telegram) getUsers(a *Account, req *tl.Object) tl.Value {
+	out := []tl.Value{}
+	for _, in := range objsOf(req, "id") {
+		switch in.Name {
+		case "inputUserSelf":
+			out = append(out, t.userObject(a, a.User))
+		case "inputUser":
+			if u, ok := t.users[longOf(in, "user_id")]; ok && u.AccessHash == longOf(in, "access_hash") {
+				out = append(out, t.userObject(a, u))
+			}
+		}
+	}
+	return out
+}
+
+// ---- sending ----
+
+// maxCaption is Telegram's default caption limit (caption_length_limit_default).
+const maxCaption = 1024
+
+func (t *Telegram) send(a *Account, req *tl.Object, media bool) (tl.Value, error) {
+	d, err := t.dialogOf(a, objOf(req, "peer"))
+	if err != nil {
+		return nil, err
+	}
+	text, rid := strOf(req, "message"), longOf(req, "random_id")
+	switch {
+	case !media && text == "":
+		return nil, tgerr.New(400, "MESSAGE_EMPTY")
+	case !media && utf8.RuneCountInString(text) > 4096:
+		return nil, tgerr.New(400, "MESSAGE_TOO_LONG")
+	case media && utf8.RuneCountInString(text) > maxCaption:
+		return nil, tgerr.New(400, "MEDIA_CAPTION_TOO_LONG")
+	case a.randomIDs[rid] != 0:
+		return nil, tgerr.New(400, "RANDOM_ID_DUPLICATE")
+	}
+	if d.peer.Kind == tglite.PeerChannel {
+		if c := t.channels[d.peer.ID]; c.Broadcast && !c.Creator {
+			return nil, tgerr.New(403, "CHAT_WRITE_FORBIDDEN")
+		}
+	}
+	s := Sent{Account: a.User.ID, Peer: d.peer, Text: text, RandomID: rid, NoWebpage: flagOf(req, "no_webpage")}
+	a.nextMsg++
+	self := a.Peer()
+	m := &message{id: a.nextMsg, out: true, peer: d.peer, from: &self, date: int(t.now().Unix()), text: text}
+	if rt := objOf(req, "reply_to"); rt.Is("inputReplyToMessage") {
+		s.ReplyTo = intOf(rt, "reply_to_msg_id")
+		m.replyTo = s.ReplyTo
+	}
+	if media {
+		if err := t.sendMedia(objOf(req, "media"), m, &s); err != nil {
+			a.nextMsg--
+			return nil, err
+		}
+	}
+	s.ID = m.id
+	a.randomIDs[rid] = m.id
+	d.messages = append(d.messages, m)
+	t.sent = append(t.sent, s)
+	if !media && d.peer.Kind == tglite.PeerUser {
+		return tl.Obj("updateShortSentMessage", tl.F("out", true), tl.F("id", m.id), tl.F("pts", 1),
+			tl.F("pts_count", 1), tl.F("date", m.date)), nil
+	}
+	users, chats := t.entities(a, []tglite.Peer{d.peer, self})
+	upd := tl.Obj("updateNewMessage", tl.F("message", t.messageObject(m)), tl.F("pts", 1), tl.F("pts_count", 1))
+	if d.peer.Kind == tglite.PeerChannel {
+		upd.Name = "updateNewChannelMessage"
+	}
+	return tl.Obj("updates", tl.F("updates", []*tl.Object{
+		tl.Obj("updateMessageID", tl.F("id", m.id), tl.F("random_id", rid)), upd,
+	}), tl.F("users", users), tl.F("chats", chats), tl.F("date", m.date), tl.F("seq", 0)), nil
+}
+
+// sendMedia turns the InputMedia of a send into the message's media and records how it came.
+func (t *Telegram) sendMedia(in *tl.Object, m *message, s *Sent) error {
+	switch in.Name {
+	case "inputMediaPhotoExternal", "inputMediaDocumentExternal", "inputMediaWebPage":
+		raw := strOf(in, "url")
+		u, err := url.Parse(raw)
+		if err != nil || u.Scheme != "https" && u.Scheme != "http" || u.Host == "" {
+			return tgerr.New(400, "WEBPAGE_CURL_FAILED")
+		}
+		s.URL = raw
+		switch in.Name {
+		case "inputMediaPhotoExternal":
+			s.Media = "photo_url"
+			m.file = t.newFile(true, "", "", syntheticJPEG)
+		case "inputMediaDocumentExternal":
+			s.Media = "document_url"
+			m.file = t.newFile(false, path.Base(u.Path), "application/octet-stream", []byte("fetched by Telegram"))
+		default:
+			s.Media = "webpage"
+			m.media = tl.Obj("messageMediaWebPage", tl.F("webpage", Object("webPagePending", tl.F("url", raw))))
+		}
+	case "inputMediaUploadedPhoto":
+		data, err := t.uploaded(objOf(in, "file"))
+		if err != nil {
+			return err
+		}
+		s.Media, s.Data = "uploaded_photo", data
+		m.file = t.newFile(true, "", "", data)
+	case "inputMediaUploadedDocument":
+		data, err := t.uploaded(objOf(in, "file"))
+		if err != nil {
+			return err
+		}
+		s.Media, s.Data, s.MIME, s.ForceFile = "uploaded_document", data, strOf(in, "mime_type"), flagOf(in, "force_file")
+		for _, a := range objsOf(in, "attributes") {
+			if a.Is("documentAttributeFilename") {
+				s.Name = strOf(a, "file_name")
+			}
+		}
+		m.file = t.newFile(false, s.Name, s.MIME, data)
+	case "inputMediaPhoto", "inputMediaDocument":
+		ref := objOf(in, "id")
+		f := t.files[longOf(ref, "id")]
+		photo := in.Name == "inputMediaPhoto"
+		switch {
+		case f == nil || f.Photo != photo || f.AccessHash != longOf(ref, "access_hash"):
+			return tgerr.New(400, "MEDIA_INVALID")
+		case !bytes.Equal(f.ref, bytesOf(ref, "file_reference")):
+			return tgerr.New(400, "FILE_REFERENCE_EXPIRED")
+		}
+		s.Media, s.FileID = "document", f.ID
+		if photo {
+			s.Media = "photo"
+		}
+		m.file = f
+	default:
+		return tgerr.New(400, "MEDIA_INVALID")
+	}
+	return nil
+}
+
+// newFile stores a file a send made; call with t.mu held.
+func (t *Telegram) newFile(photo bool, name, mime string, data []byte) *File {
+	f := &File{ID: t.id(), AccessHash: randInt64(), DC: 2, Photo: photo, Name: name, MIME: mime,
+		ref: randBytes(16), date: int(t.now().Unix())}
+	if photo {
+		f.Sizes = []PhotoSize{{Type: "x", W: 800, H: 600, Data: bytes.Clone(data)}}
+	} else {
+		f.Data = bytes.Clone(data)
+	}
+	t.files[f.ID] = f
+	return f
+}
+
+// syntheticJPEG is the photo the fake "fetches" for inputMediaPhotoExternal: a JPEG's magic, not a real image.
+var syntheticJPEG = []byte("\xff\xd8\xff\xe0synthetic photo")
