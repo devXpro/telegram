@@ -101,8 +101,8 @@ func TestLoadConfigRefuses(t *testing.T) {
 		{"no api hash", env{EnvAPIHash: ""}, ""},
 		{"api hash too short", env{EnvAPIHash: "0123456789abcdef"}, "0123456789abcdef"},
 		{"api hash not hex", env{EnvAPIHash: "0123456789abcdef0123456789abcdeg"}, "0123456789abcdeg"},
-		{"a production phone", env{EnvPhoneA: "48123456789"}, "48123456789"},
-		{"a production phone with plus", env{EnvPhoneA: "+48123456789"}, "48123456789"},
+		{"a production phone", env{EnvPhoneA: "15555550100"}, "15555550100"},
+		{"a production phone with plus", env{EnvPhoneA: "+15555550100"}, "15555550100"},
 		{"test prefix, DC 4", env{EnvPhoneA: "9996641234", EnvPhoneB: "9996645678"}, "9996641234"},
 		{"test prefix, DC 0", env{EnvPhoneA: "9996601234", EnvPhoneB: "9996605678"}, "9996601234"},
 		{"too long", env{EnvPhoneA: "99966212345"}, "99966212345"},
@@ -140,7 +140,7 @@ func TestPhoneFormat(t *testing.T) {
 		require.True(t, testPhone.MatchString(p), p)
 	}
 	for _, p := range []string{"", "999661000", "99966100000", "9996640000", "9996600000", "8996610000",
-		"+9996610000", "999661000a", "9996610000\n", "48600123456"} {
+		"+9996610000", "999661000a", "9996610000\n", "15555550101"} {
 		require.False(t, testPhone.MatchString(p), p)
 	}
 	require.Equal(t, "22222", loginCode("9996621234", 0))
@@ -202,7 +202,7 @@ func TestHarnessConfig(t *testing.T) {
 	require.ErrorIs(t, err, ErrConfig, "a production address")
 
 	bad := cfg
-	bad.PhoneA = "48123456789"
+	bad.PhoneA = "15555550100"
 	_, err = New(bad, TelegramTestDCs(), nil, nil)
 	require.ErrorIs(t, err, ErrConfig)
 
