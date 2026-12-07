@@ -94,9 +94,9 @@ upstream.
 
 The package logs through `github.com/gotd/log`. `pkg/tglite` maps it onto zap (see `pkg/tglite/log.go`): Debug lines
 are dropped, Info goes to zap Debug, Warn and Error stay. Only allowlisted attribute keys pass; any other key, and long
-numbers inside error texts, are redacted. At v0.179.0 the one secret logged above Debug is `salt.go`'s "Salt updated"
-(`old`, `new`: server salts, at Info): its keys are not on the allowlist. Debug lines carry msg ids, session ids and
-`pq` from the key exchange; none reaches the output.
+numbers inside strings and error texts, are redacted. At v0.179.0 the one secret logged above Debug is `salt.go`'s
+"Salt updated" (`old`, `new`: server salts, at Info): its keys are not on the allowlist. Debug lines carry msg ids,
+session ids and `pq` from the key exchange; none reaches the output.
 
 ## On every gotd bump
 
