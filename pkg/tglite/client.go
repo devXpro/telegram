@@ -82,7 +82,8 @@ type Config struct {
 	Backoff Backoff
 }
 
-// Device describes the client to Telegram (initConnection).
+// Device describes the client to Telegram in initConnection. Not sent yet: the wrapper of a connection's first request
+// that carries it comes with the TL schema package.
 type Device struct {
 	Model      string
 	System     string
