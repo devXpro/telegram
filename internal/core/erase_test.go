@@ -67,11 +67,20 @@ func TestDisconnectWhenTelegramDoesNotAnswer(t *testing.T) {
 func TestDeletePerson(t *testing.T) {
 	h := newHarness(t)
 	a := h.fake.AddAccount(phone, "Anna", "Test", "")
+	bob := h.fake.AddUser("Bob", "Builder", false)
+	h.fake.Say(a, bob.Peer(), bob, "hello")
 	h.connect(a, "")
+	_, err := h.svc.Chats(h.ctx(), h.c, core.ChatsQuery{})
+	require.NoError(t, err)
+	peers, err := h.st.Peers(h.ctx(), acc, sub)
+	require.NoError(t, err)
+	require.NotEmpty(t, peers, "the chat list's access hashes are kept, sealed")
+
 	require.NoError(t, h.svc.DeletePerson(h.ctx(), acc, sub))
 	require.Zero(t, h.fake.Authorizations(a))
-	_, err := h.st.Get(h.ctx(), acc, sub)
+	_, err = h.st.Get(h.ctx(), acc, sub)
 	require.ErrorIs(t, err, store.ErrNotFound)
+	require.Empty(t, h.st.Dump(), "nothing of the person is kept: no record, no peer cache")
 	require.NoError(t, h.svc.DeletePerson(h.ctx(), acc, sub), "the hub may call it again")
 	require.NoError(t, h.svc.DeletePerson(h.ctx(), acc, "per_never_seen"))
 }

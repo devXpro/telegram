@@ -529,3 +529,16 @@ func TestPeopleLogInApart(t *testing.T) {
 	require.Equal(t, core.ErrLoginExpired, st.Error, "nobody finishes someone else's login")
 	require.Equal(t, core.StepCode, h.get().Step)
 }
+
+// TestCodeIsAWord: a code Telegram sends as a word (or a phrase) is taken as typed, trimmed; its spaces stay.
+func TestCodeIsAWord(t *testing.T) {
+	h := newHarness(t)
+	a := h.fake.AddAccount(phone, "Anna", "Test", "")
+	h.fake.SetCodeType(a, "sms_word")
+	require.Equal(t, core.StepCode, h.put(map[string]string{core.FieldPhone: phone}).Step)
+	code := h.fake.Code(phone)
+	require.Contains(t, code, " ")
+	st := h.put(map[string]string{core.FieldCode: "  " + code + "\n"})
+	require.True(t, st.Configured, st.Error)
+	h.noSecrets(code)
+}

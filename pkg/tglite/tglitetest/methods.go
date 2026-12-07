@@ -31,7 +31,6 @@ func (t *Telegram) handle(key *authKey, dc int, req *tl.Object) (tl.Value, error
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	name := req.Name
-	t.calls = append(t.calls, name)
 	if errs := t.fails[name]; len(errs) > 0 {
 		t.fails[name] = errs[1:]
 		return nil, errs[0]

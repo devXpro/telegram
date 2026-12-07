@@ -24,6 +24,7 @@ type world struct {
 	family                                    *tglitetest.Chat
 	news, neighbours                          *tglitetest.Chat
 	bobRef, newsRef, famRef, neighRef, botRef string
+	first, house                              int // "Hi Anna", "our house" (a photo without its file)
 }
 
 // noFileMedia are media without a file of their own, as v1.0.0's tests had them: a photo whose file is gone, a
@@ -52,11 +53,11 @@ func newWorld(t *testing.T, mod ...func(*core.Config)) *world {
 	f.Say(w.a, w.family.Peer(), w.bob, "Dinner at seven", at(2))
 	f.Say(w.a, w.bot.Peer(), w.bot, "Sunny, 5°C", at(3))
 	f.Say(w.a, w.neighbours.Peer(), w.bob, "Lost cat", at(4))
-	first := f.Say(w.a, bobPeer, w.bob, "Hi Anna", at(10))
+	w.first = f.Say(w.a, bobPeer, w.bob, "Hi Anna", at(10))
 	f.Say(w.a, bobPeer, nil, "Hello Bob", at(11))
-	f.Say(w.a, bobPeer, w.bob, "Are you coming?", at(12), tglitetest.ReplyTo(first))
+	f.Say(w.a, bobPeer, w.bob, "Are you coming?", at(12), tglitetest.ReplyTo(w.first))
 	f.Say(w.a, bobPeer, w.bob, "Look at this", at(13), tglitetest.Forwarded("City Hall"))
-	f.Say(w.a, bobPeer, w.bob, "our house", at(14), tglitetest.Media(noFilePhoto))
+	w.house = f.Say(w.a, bobPeer, w.bob, "our house", at(14), tglitetest.Media(noFilePhoto))
 	f.Say(w.a, bobPeer, w.bob, "", at(15), tglitetest.Media(noFileVoice))
 	f.Say(w.a, w.a.Peer(), nil, "note to self", at(5))
 	f.Pin(w.a, w.family.Peer())

@@ -53,8 +53,9 @@ func (s *Service) mediaMessage(ctx context.Context, p *person, l *live, ref stri
 		return tglite.Message{}, nil, err
 	}
 	for _, m := range page.Messages {
-		if m.ID == id && m.Kind == tglite.MessageRegular && m.Media != nil && m.Media.Raw != nil &&
-			m.Media.Kind != tglite.MediaWebPage {
+		// messages.getMessages finds a private chat's or basic group's message by id alone: it must be the ref's chat's.
+		if m.ID == id && m.Peer.Key() == ch.peer.Key() && m.Kind == tglite.MessageRegular && m.Media != nil &&
+			m.Media.Raw != nil && m.Media.Kind != tglite.MediaWebPage {
 			return m, ch, nil
 		}
 	}

@@ -433,6 +433,12 @@ func (sc *serverConn) call(ctx context.Context, msgID int64, b *bin.Buffer) erro
 	sc.mu.Lock()
 	key := sc.key
 	sc.mu.Unlock()
+	t.mu.Lock()
+	t.calls = append(t.calls, req.Name)
+	t.mu.Unlock()
+	if d := t.delayOf(req.Name); d > 0 {
+		time.Sleep(d)
+	}
 	v, err := t.handle(key, sc.dc, req)
 	if err != nil {
 		var rpc *tgerr.Error

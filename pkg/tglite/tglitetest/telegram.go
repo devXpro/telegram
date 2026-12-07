@@ -212,6 +212,7 @@ type Telegram struct {
 	codes       map[string]string // the last code sent to each phone
 	noSignup    map[string]bool
 	fails       map[string][]error
+	delays      map[string][]time.Duration
 	calls       []string
 	sent        []Sent
 	files       map[int64]*File
@@ -237,7 +238,8 @@ func New() *Telegram {
 		accounts: map[string]*Account{}, users: map[int64]*User{}, chats: map[int64]*Chat{},
 		channels: map[int64]*Chat{}, keys: map[int64]*authKey{}, sessions: map[int64]bool{},
 		logins: map[string]*login{}, codes: map[string]string{}, noSignup: map[string]bool{},
-		fails: map[string][]error{}, files: map[int64]*File{}, uploads: map[int64]*upload{},
+		fails: map[string][]error{}, delays: map[string][]time.Duration{}, files: map[int64]*File{},
+		uploads: map[int64]*upload{},
 		exports: map[int64]*export{}, conns: map[*serverConn]bool{},
 	}
 }
@@ -477,4 +479,23 @@ func (t *Telegram) String() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return fmt.Sprintf("tglitetest.Telegram(%d accounts)", len(t.accounts))
+}
+
+// Delay makes the next call of method wait d before the fake answers it (its connection's other requests wait too).
+func (t *Telegram) Delay(method string, d time.Duration) {
+	t.mu.Lock()
+	t.delays[method] = append(t.delays[method], d)
+	t.mu.Unlock()
+}
+
+// delayOf takes the delay of a call of method, 0 for none.
+func (t *Telegram) delayOf(method string) time.Duration {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	ds := t.delays[method]
+	if len(ds) == 0 {
+		return 0
+	}
+	t.delays[method] = ds[1:]
+	return ds[0]
 }
