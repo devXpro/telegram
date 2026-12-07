@@ -80,6 +80,17 @@ type mtServer struct {
 	calls     []serverCall
 	// peers are the addresses help.getConfig lists; nil: this server's.
 	peers []DCOption
+	// hook, when set, may take over a request (method: "test" or the TL method): true means it did.
+	hook func(ctx context.Context, sc *srvConn, msgID int64, method string) bool
+	// refuseExchange makes the server close a connection that starts a key exchange.
+	refuseExchange bool
+}
+
+// setHook sets the server's hook.
+func (s *mtServer) setHook(h func(ctx context.Context, sc *srvConn, msgID int64, method string) bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.hook = h
 }
 
 // serverCall is a request as the server got it: the wrappers around its method, outermost first.
@@ -330,6 +341,12 @@ func (s *mtServer) serve(ctx context.Context, c transport.Conn) {
 		var id [8]byte
 		copy(id[:], b.Buf[:8])
 		if id == ([8]byte{}) {
+			s.mu.Lock()
+			refuse := s.refuseExchange
+			s.mu.Unlock()
+			if refuse {
+				return
+			}
 			// A key exchange: gotd's server side reads the first message again.
 			res, err := exchange.NewExchanger(&replayConn{Conn: c, first: &b}, s.dc).
 				Server(exchange.PrivateKey{RSA: s.rsa}).Run(ctx)
@@ -442,7 +459,11 @@ func (sc *srvConn) call(ctx context.Context, msgID int64, seqNo int, b *bin.Buff
 		c.method = o.Name
 		s.mu.Lock()
 		s.calls = append(s.calls, c)
+		hook := s.hook
 		s.mu.Unlock()
+		if hook != nil && hook(ctx, sc, msgID, o.Name) {
+			return nil
+		}
 		if !o.Is("help.getConfig") {
 			return sc.result(ctx, msgID, &mt.RPCError{ErrorCode: 400, ErrorMessage: "METHOD_NOT_EXPECTED"})
 		}
@@ -457,7 +478,11 @@ func (sc *srvConn) call(ctx context.Context, msgID int64, seqNo int, b *bin.Buff
 	s.calls = append(s.calls, c)
 	s.requests = append(s.requests, r.N)
 	s.seqs = append(s.seqs, msgSeq{msgID: msgID, seqNo: seqNo})
+	hook := s.hook
 	s.mu.Unlock()
+	if hook != nil && hook(ctx, sc, msgID, "test") {
+		return nil
+	}
 	var res bin.Encoder = &testResp{N: r.N}
 	if e := s.answer(r.N); e != nil {
 		res = e
