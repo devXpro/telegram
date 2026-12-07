@@ -24,9 +24,9 @@ gotd's generated `tg` package (900k lines, about 5 GB to compile) is not part of
 | `telegram_read` | read | A chat's messages (30 by default, at most 100, older ones with `before`): id, time, sender, replies, forwards, media, text. It does **not** mark them read. |
 | `telegram_search` | read | Messages holding some words, in one chat or in all. |
 | `telegram_media` | read | The photo or file of a message, by its media ref (below). |
-| `telegram_prepare_message` | write | A draft, a new message or a reply, into a chat you already have, with one attachment or none; nothing is sent. It answers with the exact recipient, text and attachment and a draft id. |
-| `telegram_send_prepared` | write | Sends a draft once, after the person said yes to it. |
-| `telegram_mark_read` | write | Marks a chat read; the senders then see the read ticks. Only when the person asks. |
+| `telegram_prepare_message` | write | A draft, a new message or a reply, into a chat you already have, with one attachment or none; nothing is sent. It answers with the exact recipient, text and attachment, a draft id and the arguments of the send. |
+| `telegram_send_prepared` | write | Sends a draft once, after the person said yes to it. Its arguments carry the draft's recipient, text and attachment, copied from the draft, and must match it (below). Never set it to "always allow". |
+| `telegram_mark_read` | write | Marks a chat read; the senders then see the read ticks. Only when the person asks. Never set it to "always allow". |
 
 The three reading tools answer JSON, one chat or message per line, for example:
 
@@ -75,15 +75,38 @@ and thumbnails.
 - `media_ref`: the photo or file of a message (its media ref), sent again as a new message, without "Forwarded from".
 
 With an attachment the text is its caption (at most 1024 characters). `link_preview: false` sends a text without the
-preview of its link. The draft shows the attachment exactly: the link, or the file's name, type, size and the start of
-its SHA-256, or the message it comes from. An inline file stays with its draft, in memory, and goes up to Telegram
-only when the person said yes; the module checks that the SHA-256 of what went up is the draft's.
+preview of its link. The draft shows the attachment exactly, with its identity: the link; or the file's name, type,
+size and `sha256:` with the first 128 bits of its SHA-256; or the message it comes from and the photo or document
+it holds there (`photo <id>`, `document <id>`: the send goes out with that one or not at all). A text file's draft
+also shows what it says: all of it up to 2 KiB, else its first 2 KiB and how many bytes are not shown, each line
+after `| `. An inline file stays with its draft, in memory, and goes up to Telegram only when the person said yes; the
+module checks that the SHA-256 of what went up is the draft's.
 
 What the person cannot see does not go out unseen: Unicode tag characters (U+E0000 to U+E007F) are refused in texts,
 captions and file names (`invisible_text`); any other invisible or direction-changing character (zero-width
 characters, LRM and RLM, the bidi embeddings, overrides and isolates, the BOM…) is shown in the draft as its code
-point, `⟦U+200B⟧`, with a warning line that counts them. A zero-width joiner inside an emoji sequence is part of the
-picture and stays as it is.
+point, `⟦U+200B⟧`, with a warning line that counts them, in the text, a file name, a text file and the recipient's
+name. A literal `⟦` is shown as `⟦U+27E6⟧`, so a shown text stands for exactly one text. A zero-width joiner inside an
+emoji sequence is part of the picture and stays as it is.
+
+**The person's yes is bound to what goes out.** The draft's answer ends with the arguments of
+`telegram_send_prepared`, one line of JSON:
+
+```
+{"draft":"d_k3v9q2m7xa","chat":"u42","to":"Bob Builder","text":"the list","attachment":"sha256:0f1e2d3c4b5a69788796a5b4c3d2e1f0"}
+```
+
+The assistant copies them verbatim into the call: `chat` and `to` (the recipient's ref and name), `text` (the text
+or caption **as the draft shows it**, with its `⟦U+…⟧` escapes, never the raw characters) and `attachment` (its
+identity, absent when there is none). The module sends only when every one of them is the draft's; anything else is
+refused (`mismatch`), nothing goes out and the draft stays. So the MCP client's approval dialog of the send, drawn
+by the client and not by the assistant, shows the person the recipient, the text and the attachment at the moment of
+their yes, invisible characters included: an assistant that prepared something else than it told the person (a
+prompt injection, for example) cannot send it under an innocent-looking draft id.
+
+**Never set `telegram_send_prepared` or `telegram_mark_read` to "always allow"** (in Claude, ChatGPT or any MCP
+client): the client's approval dialog of each call is what binds the person's yes. `telegram_prepare_message` sends
+nothing and may be allowed.
 
 Bigger files go through Telegram: put the file into Saved Messages in Telegram, then send it on by `media_ref`; or
 give an https link (`file_url`).
