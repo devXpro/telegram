@@ -3,7 +3,7 @@
 A [Family Hub](https://github.com/devXpro/family-hub) module: your own Telegram account in your assistant. Each
 person of a family connects their own Telegram and reads, searches, opens photos and files and sends through ChatGPT
 or Claude; nobody else, in the family or outside it, sees it. Connector URL: `https://<hub>/mcp/telegram`. Version
-1.1.0 (`version` in `hub-module.yaml` and in `cmd/telegram/main.go`).
+1.1.1 (`version` in `hub-module.yaml` and in `cmd/telegram/main.go`).
 
 It is an unofficial Telegram client of its own, light enough for the hub's module builder (2 GiB, 2 CPUs):
 

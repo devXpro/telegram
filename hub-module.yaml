@@ -7,7 +7,7 @@ name: Telegram
 description: >-
   Your own Telegram account in your assistant: read and search your chats, open their photos and files, and
   send what you prepared and said yes to. Each person sees only their own Telegram.
-version: "1.1.0"
+version: "1.1.1"
 http:
   port: 8080
   health: /healthz
