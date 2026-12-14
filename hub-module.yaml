@@ -5,8 +5,8 @@ contract: 1
 id: telegram
 name: Telegram
 description: >-
-  Your own Telegram account in your assistant: read and search your chats, open their photos and files, and
-  send or edit what you prepared and said yes to. Each person sees only their own Telegram.
+  Your own Telegram in your assistant: read, search, open photos and files, see who read your messages, react,
+  and send or edit what you said yes to. Each person sees only their own.
 version: "1.2.0"
 http:
   port: 8080
@@ -29,6 +29,10 @@ tools:
     title: Open a Telegram photo or file
     description: A message's photo, an image, a thumbnail or a text file; protected media is refused.
     access: read
+  - name: telegram_read_status
+    title: Who read your Telegram message
+    description: Whether, when and (in a small group) who read one of your own messages.
+    access: read
   - name: telegram_prepare_message
     title: Prepare a Telegram message
     description: A draft into an existing chat, with an attachment or not; nothing is sent.
@@ -50,6 +54,12 @@ tools:
     description: >-
       Edits the message once, as the draft the person said yes to; the call carries the chat, message and new
       text, and the person's approval of it is the yes, so never set it to "always allow".
+    access: write
+  - name: telegram_react
+    title: React to a Telegram message
+    description: >-
+      Sets or takes away your emoji reaction at once, no draft; the call shows the chat, message and emoji, and the
+      person's approval of it is the yes.
     access: write
   - name: telegram_mark_read
     title: Mark a Telegram chat read

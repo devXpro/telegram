@@ -359,8 +359,8 @@ func TestManifestMatchesTheModule(t *testing.T) {
 		names = append(names, tool.Name)
 	}
 	require.Equal(t, []string{"telegram_chats", "telegram_read", "telegram_search", "telegram_media",
-		"telegram_prepare_message", "telegram_send_prepared", "telegram_prepare_edit", "telegram_edit_prepared",
-		"telegram_mark_read"}, names)
+		"telegram_read_status", "telegram_prepare_message", "telegram_send_prepared", "telegram_prepare_edit",
+		"telegram_edit_prepared", "telegram_react", "telegram_mark_read"}, names)
 }
 
 func TestInstructions(t *testing.T) {
@@ -465,6 +465,8 @@ func TestPeopleSeeOnlyTheirOwn(t *testing.T) {
 		"telegram_mark_read":       {"chat": ref},
 		"telegram_media":           {"ref": ref + "/1"},
 		"telegram_prepare_edit":    {"chat": ref, "message": 1, "text": "hi"},
+		"telegram_read_status":     {"chat": ref, "message": 1},
+		"telegram_react":           {"chat": ref, "message": 1, "emoji": "👍"},
 	} {
 		text, refused := call(t, cs, tool, args)
 		require.True(t, refused, tool)
@@ -559,6 +561,34 @@ func TestPrepareAndEditOverMCP(t *testing.T) {
 	_, refused = call(t, cs, "telegram_edit_prepared", args)
 	require.True(t, refused, "an edit draft is applied once")
 	require.Len(t, r.fake.Edits(), 1)
+}
+
+// TestReadStatusAndReactOverMCP: the read status of the person's own message, and a reaction set at once and taken
+// away; another person of the family reaches neither.
+func TestReadStatusAndReactOverMCP(t *testing.T) {
+	r := newRig(t, rigOptions{})
+	a := r.fake.AddAccount("+99966 2 0001", "Anna", "Test", "")
+	bob := r.fake.AddUser("Bob", "Builder", false)
+	theirs := r.fake.Say(a, bob.Peer(), bob, "dinner at 7?")
+	mine := r.fake.Say(a, bob.Peer(), nil, "yes")
+	r.connect("per_anna", a)
+	cs := r.mcp("per_anna")
+	ref := "u" + strconv.FormatInt(bob.ID, 10)
+
+	require.Contains(t, ok(t, cs, "telegram_read", map[string]any{"chat": ref}), `"from_me":true,"text":"yes","read":true`)
+	require.Contains(t, ok(t, cs, "telegram_read_status", map[string]any{"chat": ref, "message": mine}), `"read":true`)
+	text, refused := call(t, cs, "telegram_read_status", map[string]any{"chat": ref, "message": theirs})
+	require.True(t, refused)
+	require.Contains(t, text, "your own messages only")
+
+	require.Contains(t, ok(t, cs, "telegram_react", map[string]any{"chat": ref, "message": theirs, "emoji": "👍"}),
+		`"done":"reaction set"`)
+	require.Equal(t, "👍", r.fake.MyReaction(a, bob.Peer(), theirs))
+	_, refused = call(t, r.mcp("per_olga"), "telegram_react", map[string]any{"chat": ref, "message": theirs})
+	require.True(t, refused)
+	require.Contains(t, ok(t, cs, "telegram_react", map[string]any{"chat": ref, "message": theirs}),
+		`"done":"reaction taken away"`)
+	require.Empty(t, r.fake.MyReaction(a, bob.Peer(), theirs))
 }
 
 // sendArgs are the arguments of telegram_send_prepared as the draft's answer gives them, on its last line.

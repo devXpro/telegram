@@ -100,6 +100,34 @@ type message struct {
 	Action    string   `json:"action,omitempty"` // a service message: "chat add user"
 	Media     *media   `json:"media,omitempty"`
 	Text      string   `json:"text,omitempty"`
+	// Read is set on the person's own messages in telegram_read: the other side read it (in a group: someone did).
+	Read *bool `json:"read,omitempty"`
+	// Reactions are the reactions on the message.
+	Reactions []reactionOut `json:"reactions,omitempty"`
+}
+
+// reactionOut is one reaction on a message: its emoji (or "custom emoji", "paid"), how many chose it, and whether
+// the person did.
+type reactionOut struct {
+	Emoji string `json:"emoji"`
+	Count int    `json:"count"`
+	Mine  bool   `json:"mine,omitempty"`
+}
+
+// reactionsOf maps a message's reactions for the answers.
+func reactionsOf(rs []tglite.Reaction) []reactionOut {
+	var out []reactionOut
+	for _, r := range rs {
+		e := r.Emoji
+		switch r.Kind {
+		case "custom":
+			e = "custom emoji"
+		case "paid":
+			e = "paid (Stars)"
+		}
+		out = append(out, reactionOut{Emoji: e, Count: r.Count, Mine: r.Mine})
+	}
+	return out
 }
 
 // chatRef names a chat in an answer.
@@ -227,7 +255,8 @@ func (m *message) from(p tglite.Peer, ent tglite.Entities, me self) {
 func (s *Service) message(m tglite.Message, ent tglite.Entities, me self) (message, bool) {
 	switch m.Kind {
 	case tglite.MessageRegular:
-		out := message{ID: m.ID, Time: s.clock(m.Date), Text: m.Text, Media: mediaOf(m), Edited: !m.EditDate.IsZero()}
+		out := message{ID: m.ID, Time: s.clock(m.Date), Text: m.Text, Media: mediaOf(m), Edited: !m.EditDate.IsZero(),
+			Reactions: reactionsOf(m.Reactions)}
 		switch {
 		case m.Out:
 			out.FromMe = true

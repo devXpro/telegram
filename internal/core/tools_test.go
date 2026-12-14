@@ -75,6 +75,7 @@ type answer struct {
 	Total      int         `json:"total"`
 	Note       string      `json:"note"`
 	ReadStatus string      `json:"read_status"`
+	ReadMarks  string      `json:"read_marks"`
 	Older      string      `json:"older"`
 	In         string      `json:"in"`
 	Chat       *chatRefOut `json:"chat"`
@@ -108,6 +109,12 @@ type msgOut struct {
 	Action    string      `json:"action"`
 	Media     *mediaOut   `json:"media"`
 	Text      string      `json:"text"`
+	Read      *bool       `json:"read"`
+	Reactions []struct {
+		Emoji string `json:"emoji"`
+		Count int    `json:"count"`
+		Mine  bool   `json:"mine"`
+	} `json:"reactions"`
 }
 
 type mediaOut struct {
@@ -200,7 +207,9 @@ func TestReadNeverMarksRead(t *testing.T) {
 	require.Len(t, ms, 6)
 	require.Equal(t, msgOut{ID: ms[0].ID, Time: "2026-12-06 21:10", From: "Bob Builder", FromRef: w.bobRef,
 		Text: "Hi Anna"}, ms[0])
-	require.Equal(t, msgOut{ID: ms[1].ID, Time: "2026-12-06 21:11", FromMe: true, Text: "Hello Bob"}, ms[1])
+	read := true // the fake's other side has read everything
+	require.Equal(t, msgOut{ID: ms[1].ID, Time: "2026-12-06 21:11", FromMe: true, Text: "Hello Bob", Read: &read},
+		ms[1])
 	require.Equal(t, ms[0].ID, ms[2].ReplyTo)
 	require.Equal(t, "Are you coming?", ms[2].Text)
 	require.Equal(t, "City Hall", ms[3].Forwarded)

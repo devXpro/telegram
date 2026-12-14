@@ -253,6 +253,19 @@ type Message struct {
 	Action string
 	// Raw is the TL object as decoded, for fields the model does not carry. Never log it.
 	Raw *tl.Object
+	// Reactions are the reactions on the message, as Telegram counts them; nil for none.
+	Reactions []Reaction
+}
+
+// Reaction is one reaction on a message (TL reactionCount).
+type Reaction struct {
+	// Emoji is the reaction's emoji; "" for a custom emoji or a paid reaction (Kind says which).
+	Emoji string
+	// Kind is "emoji", "custom" (a custom emoji) or "paid" (Telegram Stars).
+	Kind  string
+	Count int
+	// Mine reports the person's own reaction (chosen_order).
+	Mine bool
 }
 
 // Entity is a formatting or link span of a text (TL messageEntity*). Offset and Length count UTF-16 code units.
@@ -664,11 +677,35 @@ func messageOf(o *tl.Object, ent Entities) Message {
 	m.GroupedID = longOf(o, "grouped_id")
 	m.PostAuthor = strOf(o, "post_author")
 	m.ViaBotID = longOf(o, "via_bot_id")
+	m.Reactions = reactionsOf(objOf(o, "reactions"))
 	m.Media = mediaOf(objOf(o, "media"))
 	if m.Media != nil {
 		m.Media.Peer, m.Media.MsgID, m.Media.Protected = m.Peer, m.ID, m.Protected
 	}
 	return m
+}
+
+// reactionsOf maps a TL messageReactions; nil for none.
+func reactionsOf(o *tl.Object) []Reaction {
+	if !o.Is("messageReactions") {
+		return nil
+	}
+	var out []Reaction
+	for _, rc := range objs(o, "results") {
+		r := Reaction{Count: intOf(rc, "count"), Mine: rc.Has("chosen_order")}
+		switch re := objOf(rc, "reaction"); {
+		case re.Is("reactionEmoji"):
+			r.Kind, r.Emoji = "emoji", strOf(re, "emoticon")
+		case re.Is("reactionCustomEmoji"):
+			r.Kind = "custom"
+		case re.Is("reactionPaid"):
+			r.Kind = "paid"
+		default:
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
 }
 
 // chatProtected reports a chat's noforwards; a group or channel the answer does not describe counts as protected.

@@ -1,8 +1,8 @@
 # telegram
 
 A [Family Hub](https://github.com/devXpro/family-hub) module: your own Telegram account in your assistant. Each
-person of a family connects their own Telegram and reads, searches, opens photos and files and sends through ChatGPT
-or Claude; nobody else, in the family or outside it, sees it. Connector URL: `https://<hub>/mcp/telegram`. Version
+person of a family connects their own Telegram and reads, searches, opens photos and files, sees who read their
+messages, reacts, and sends and edits messages through ChatGPT or Claude; nobody else, in the family or outside it, sees it. Connector URL: `https://<hub>/mcp/telegram`. Version
 1.2.0 (`version` in `hub-module.yaml` and in `cmd/telegram/main.go`).
 
 It is an unofficial Telegram client of its own, light enough for the hub's module builder (2 GiB, 2 CPUs):
@@ -24,10 +24,12 @@ gotd's generated `tg` package (900k lines, about 5 GB to compile) is not part of
 | `telegram_read` | read | A chat's messages (30 by default, at most 100, older ones with `before`): id, time, sender, replies, forwards, media, text. It does **not** mark them read. |
 | `telegram_search` | read | Messages holding some words, in one chat or in all. |
 | `telegram_media` | read | The photo or file of a message, by its media ref (below). |
+| `telegram_read_status` | read | Whether the other side read one of your own messages: in a private chat also when, in a small group who and when (below). |
 | `telegram_prepare_message` | write | A draft, a new message or a reply, into a chat you already have, with one attachment or none; nothing is sent. It answers with the exact recipient, text and attachment, a draft id and the arguments of the send. |
 | `telegram_send_prepared` | write | Sends a draft once, after the person said yes to it. Its arguments carry the draft's recipient, text and attachment, copied from the draft, and must match it (below). Never set it to "always allow". |
 | `telegram_prepare_edit` | write | A draft of an edit of one of your own sent messages: its new text, or the new caption of its photo or file; nothing changes. It answers with the chat, the message, its old and new text, an edit draft id and the arguments of the edit. |
 | `telegram_edit_prepared` | write | Applies an edit draft once, after the person said yes to it. Its arguments carry the draft's chat, message and new text, and must match it (below). Never set it to "always allow". |
+| `telegram_react` | write | Sets your emoji reaction to a message at once, no draft, replacing yours; an empty emoji takes it away. |
 | `telegram_mark_read` | write | Marks a chat read; the senders then see the read ticks. Only when the person asks. Never set it to "always allow". |
 
 The three reading tools answer JSON, one chat or message per line, for example:
@@ -124,6 +126,22 @@ does. Before the edit the module reads the message again: one changed elsewhere 
 edit date) is never overwritten (`changed`); one that already has the new text counts as done; neither uses up a
 send. A broadcast channel's posts have no 48-hour warning. An edit draft cannot be sent as a new message, nor a message draft applied as an edit
 (`wrong_draft`). Edits and sends share the limits below.
+
+**Read status.** `telegram_read` gives each of the person's own messages `read`: true once the other side read it
+(in a group: once at least one member did), from the chat's fresh read mark; the answer's `read_marks` says so.
+Saved Messages and channels have none. `telegram_read_status` takes the chat and one of the person's own messages
+and answers JSON: `read`; in a private chat `read_at`, unless the other user or the person hides read times
+(Telegram's Privacy, Last Seen) or the message is older than 7 days, which `note` says; in a group `readers`, each
+with name, ref and time, for groups up to 100 members and messages up to 7 days old.
+
+**Reactions.** `telegram_react` takes the chat, a message id and one standard emoji, and sets the person's reaction
+at once: there is no draft, the client's approval dialog of the call (chat, message, emoji) is the person's yes.
+It replaces the reaction they had; an empty emoji takes it away; the same one again changes nothing. A chat picks
+the reactions it allows: a refused one comes back as `reaction_not_allowed`; custom emoji are not supported.
+`telegram_read` shows each message's reactions (`emoji`, `count`, and `mine` for the person's). At most 30
+reactions an hour per person (`DefaultReactionsPerHour`), apart from sends. Setting `telegram_react` to "always
+allow" lets the assistant react without asking: an assistant misled by a message's text could then react on the
+person's behalf, where others see it.
 
 **Never set `telegram_send_prepared`, `telegram_edit_prepared` or `telegram_mark_read` to "always allow"** (in
 Claude, ChatGPT or any MCP client): the client's approval dialog of each call is what binds the person's yes.

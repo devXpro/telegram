@@ -84,6 +84,14 @@ func (t *Telegram) handle(key *authKey, dc int, req *tl.Object) (tl.Value, error
 		return t.send(a, req, true)
 	case "messages.editMessage":
 		return t.edit(a, req)
+	case "messages.getPeerDialogs":
+		return t.getPeerDialogs(a, req)
+	case "messages.getOutboxReadDate":
+		return t.getOutboxReadDate(a, req)
+	case "messages.getMessageReadParticipants":
+		return t.getReadParticipants(a, req)
+	case "messages.sendReaction":
+		return t.sendReaction(a, req)
 	case "messages.readHistory":
 		return t.readHistory(a, req)
 	case "channels.readHistory":
@@ -393,6 +401,9 @@ func (t *Telegram) messageObject(m *message) *tl.Object {
 	if len(m.entities) > 0 {
 		o.Fields = append(o.Fields, tl.F("entities", m.entities))
 	}
+	if rs := m.reactionObject(); rs != nil {
+		o.Fields = append(o.Fields, tl.F("reactions", rs))
+	}
 	switch {
 	case m.file != nil:
 		o.Fields = append(o.Fields, tl.F("media", m.file.media(m.fileFlags)))
@@ -506,12 +517,7 @@ func (t *Telegram) getDialogs(a *Account, req *tl.Object) tl.Value {
 	var peers []tglite.Peer
 	for _, d := range page {
 		top := d.top()
-		o := Object("dialog", tl.F("peer", peerObject(d.peer)), tl.F("top_message", top.id),
-			tl.F("read_inbox_max_id", d.readIn), tl.F("read_outbox_max_id", top.id), tl.F("unread_count", d.unread()))
-		if d.pinned {
-			o.Fields = append(o.Fields, tl.F("pinned", true))
-		}
-		dialogs = append(dialogs, o)
+		dialogs = append(dialogs, d.object())
 		tops = append(tops, top)
 		peers = append(peers, d.peer)
 	}
@@ -788,6 +794,166 @@ func (t *Telegram) send(a *Account, req *tl.Object, media bool) (tl.Value, error
 	return tl.Obj("updates", tl.F("updates", []*tl.Object{
 		tl.Obj("updateMessageID", tl.F("id", m.id), tl.F("random_id", rid)), upd,
 	}), tl.F("users", users), tl.F("chats", chats), tl.F("date", m.date), tl.F("seq", 0)), nil
+}
+
+// object is the TL dialog of d.
+func (d *dialog) object() *tl.Object {
+	top := d.top()
+	readOut := top.id
+	if d.readOut != nil {
+		readOut = *d.readOut
+	}
+	o := Object("dialog", tl.F("peer", peerObject(d.peer)), tl.F("top_message", top.id),
+		tl.F("read_inbox_max_id", d.readIn), tl.F("read_outbox_max_id", readOut), tl.F("unread_count", d.unread()))
+	if d.pinned {
+		o.Fields = append(o.Fields, tl.F("pinned", true))
+	}
+	return o
+}
+
+// reactionObject is m's messageReactions, nil for none.
+func (m *message) reactionObject() *tl.Object {
+	var results []*tl.Object
+	mineDone := false
+	for _, r := range m.reactions {
+		n, mine := r.others, r.emoji == m.mine
+		if mine {
+			n, mineDone = n+1, true
+		}
+		rc := tl.Obj("reactionCount", tl.F("reaction", tl.Obj("reactionEmoji", tl.F("emoticon", r.emoji))),
+			tl.F("count", n))
+		if mine {
+			rc.Fields = append(rc.Fields, tl.F("chosen_order", 0))
+		}
+		results = append(results, rc)
+	}
+	if m.mine != "" && !mineDone {
+		results = append(results, tl.Obj("reactionCount", tl.F("chosen_order", 0),
+			tl.F("reaction", tl.Obj("reactionEmoji", tl.F("emoticon", m.mine))), tl.F("count", 1)))
+	}
+	if len(results) == 0 {
+		return nil
+	}
+	return tl.Obj("messageReactions", tl.F("results", results))
+}
+
+// readWindow is how long Telegram keeps read times and read receipts: 7 days.
+const readWindow = 7 * 24 * 60 * 60
+
+func (t *Telegram) getPeerDialogs(a *Account, req *tl.Object) (tl.Value, error) {
+	var (
+		dialogs []*tl.Object
+		tops    []*message
+		peers   []tglite.Peer
+	)
+	for _, in := range objsOf(req, "peers") {
+		d, err := t.dialogOf(a, objOf(in, "peer"))
+		if err != nil {
+			return nil, err
+		}
+		dialogs = append(dialogs, d.object())
+		tops = append(tops, d.top())
+		peers = append(peers, d.peer)
+	}
+	users, chats := t.entities(a, append(peers, messagePeers(tops)...))
+	return tl.Obj("messages.peerDialogs", tl.F("dialogs", dialogs), tl.F("messages", t.messageObjects(tops)),
+		tl.F("chats", chats), tl.F("users", users), tl.F("state", tl.Obj("updates.state", tl.F("pts", 1),
+			tl.F("qts", 0), tl.F("date", int(t.now().Unix())), tl.F("seq", 0), tl.F("unread_count", 0)))), nil
+}
+
+// ownMessage is account a's own message msg_id of the dialog peer names, or Telegram's refusal.
+func (t *Telegram) ownMessage(a *Account, req *tl.Object) (*dialog, *message, error) {
+	d, err := t.dialogOf(a, objOf(req, "peer"))
+	if err != nil {
+		return nil, nil, err
+	}
+	m := d.find(intOf(req, "msg_id"))
+	if m == nil || !m.out {
+		return nil, nil, tgerr.New(400, "MSG_ID_INVALID")
+	}
+	return d, m, nil
+}
+
+func (t *Telegram) getOutboxReadDate(a *Account, req *tl.Object) (tl.Value, error) {
+	d, m, err := t.ownMessage(a, req)
+	switch {
+	case err != nil:
+		return nil, err
+	case d.peer.Kind != tglite.PeerUser:
+		return nil, tgerr.New(400, "PEER_ID_INVALID")
+	case d.hideRead:
+		return nil, tgerr.New(403, "USER_PRIVACY_RESTRICTED")
+	case int(t.now().Unix())-m.date > readWindow:
+		return nil, tgerr.New(400, "MESSAGE_TOO_OLD")
+	}
+	date := d.readDates[m.id]
+	if date == 0 { // read by the dialog's mark, when it was sent; or not read yet
+		readOut := d.top().id
+		if d.readOut != nil {
+			readOut = *d.readOut
+		}
+		if m.id > readOut {
+			return nil, tgerr.New(400, "MESSAGE_NOT_READ_YET")
+		}
+		date = m.date
+	}
+	return tl.Obj("outboxReadDate", tl.F("date", date)), nil
+}
+
+func (t *Telegram) getReadParticipants(a *Account, req *tl.Object) (tl.Value, error) {
+	d, m, err := t.ownMessage(a, req)
+	switch {
+	case err != nil:
+		return nil, err
+	case d.peer.Kind == tglite.PeerUser:
+		return nil, tgerr.New(400, "PEER_ID_INVALID")
+	case d.tooBig:
+		return nil, tgerr.New(400, "CHAT_TOO_BIG")
+	case int(t.now().Unix())-m.date > readWindow:
+		return nil, tgerr.New(400, "MSG_TOO_OLD")
+	}
+	out := []tl.Value{}
+	for _, r := range d.readers[m.id] {
+		out = append(out, tl.Obj("readParticipantDate", tl.F("user_id", r.user), tl.F("date", r.date)))
+	}
+	return out, nil
+}
+
+func (t *Telegram) sendReaction(a *Account, req *tl.Object) (tl.Value, error) {
+	d, err := t.dialogOf(a, objOf(req, "peer"))
+	if err != nil {
+		return nil, err
+	}
+	m := d.find(intOf(req, "msg_id"))
+	if m == nil || m.action != nil {
+		return nil, tgerr.New(400, "MESSAGE_ID_INVALID")
+	}
+	emoji := ""
+	if rs := objsOf(req, "reaction"); len(rs) > 0 {
+		if len(rs) > 1 || !rs[0].Is("reactionEmoji") || strOf(rs[0], "emoticon") == "" {
+			return nil, tgerr.New(400, "REACTION_INVALID")
+		}
+		emoji = strOf(rs[0], "emoticon")
+	}
+	if emoji != "" && d.reactions != nil && !slices.Contains(d.reactions, emoji) {
+		return nil, tgerr.New(400, "REACTION_INVALID")
+	}
+	if emoji == m.mine {
+		return nil, tgerr.New(400, "MESSAGE_NOT_MODIFIED")
+	}
+	m.mine = emoji
+	users, chats := t.entities(a, []tglite.Peer{d.peer})
+	upd := tl.Obj("updateMessageReactions", tl.F("peer", peerObject(d.peer)), tl.F("msg_id", m.id),
+		tl.F("reactions", m.reactionObjectOrEmpty()))
+	return tl.Obj("updates", tl.F("updates", []*tl.Object{upd}), tl.F("users", users), tl.F("chats", chats),
+		tl.F("date", int(t.now().Unix())), tl.F("seq", 0)), nil
+}
+
+func (m *message) reactionObjectOrEmpty() *tl.Object {
+	if o := m.reactionObject(); o != nil {
+		return o
+	}
+	return tl.Obj("messageReactions", tl.F("results", []*tl.Object{}))
 }
 
 // editTimeLimit is Telegram's default edit_time_limit: 48 hours, except in Saved Messages and broadcast channels.

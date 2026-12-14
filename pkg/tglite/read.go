@@ -24,7 +24,8 @@ type Invoker interface {
 // Errors are the Invoker's (ErrSessionRevoked, *FloodWaitError, ErrUnavailable… pass through as they are) plus the
 // refusals this layer names: *RefusedError (errors.Is with ErrPeerInvalid, ErrNoAccess, ErrMessageInvalid,
 // ErrReplyInvalid, ErrWriteForbidden, ErrContentRejected, ErrProtectedContent, ErrEditExpired, ErrNotAuthor,
-// ErrNotModified), *UnknownPeerError, and Send's own.
+// ErrNotModified, ErrReadDateHidden, ErrNotReadYet, ErrReadTooOld, ErrChatTooBig, ErrReactionInvalid,
+// ErrReactionsTooMany), *UnknownPeerError, and Send's own.
 // Other Telegram refusals stay *tgerr.Error. No error carries a text, a name or a phone number.
 type Messenger struct {
 	inv   Invoker
@@ -77,8 +78,21 @@ var (
 	ErrEditExpired = errors.New("tglite: the time to edit this message is over")
 	// ErrNotAuthor: only the message's author may edit it (MESSAGE_AUTHOR_REQUIRED).
 	ErrNotAuthor = errors.New("tglite: only the author may edit this message")
-	// ErrNotModified: the edit changes nothing (MESSAGE_NOT_MODIFIED).
-	ErrNotModified = errors.New("tglite: the message already is as the edit would make it")
+	// ErrNotModified: the edit or reaction changes nothing (MESSAGE_NOT_MODIFIED).
+	ErrNotModified = errors.New("tglite: the message already is as the change would make it")
+	// ErrReadDateHidden: the other user, or the person, hides read times (USER_PRIVACY_RESTRICTED,
+	// YOUR_PRIVACY_RESTRICTED).
+	ErrReadDateHidden = errors.New("tglite: the read time is hidden by privacy settings")
+	// ErrNotReadYet: the message is not read yet (MESSAGE_NOT_READ_YET).
+	ErrNotReadYet = errors.New("tglite: the message is not read yet")
+	// ErrReadTooOld: Telegram keeps who read a message and when for 7 days only (MESSAGE_TOO_OLD, MSG_TOO_OLD).
+	ErrReadTooOld = errors.New("tglite: the message is too old for its read receipts")
+	// ErrChatTooBig: the group is too big for read receipts (CHAT_TOO_BIG).
+	ErrChatTooBig = errors.New("tglite: the group is too big for read receipts")
+	// ErrReactionInvalid: the chat does not allow this reaction, or it is not one (REACTION_INVALID, REACTION_EMPTY).
+	ErrReactionInvalid = errors.New("tglite: the reaction is not allowed here")
+	// ErrReactionsTooMany: the message has as many different reactions as it may (REACTIONS_TOO_MANY).
+	ErrReactionsTooMany = errors.New("tglite: the message has too many different reactions")
 )
 
 // refusals maps Telegram's error types to the refusals above.
@@ -146,6 +160,16 @@ var refusals = map[string]error{
 	"MESSAGE_EDIT_TIME_EXPIRED": ErrEditExpired,
 	"MESSAGE_AUTHOR_REQUIRED":   ErrNotAuthor,
 	"MESSAGE_NOT_MODIFIED":      ErrNotModified,
+
+	"USER_PRIVACY_RESTRICTED": ErrReadDateHidden,
+	"YOUR_PRIVACY_RESTRICTED": ErrReadDateHidden,
+	"MESSAGE_NOT_READ_YET":    ErrNotReadYet,
+	"MESSAGE_TOO_OLD":         ErrReadTooOld,
+	"MSG_TOO_OLD":             ErrReadTooOld,
+	"CHAT_TOO_BIG":            ErrChatTooBig,
+	"REACTION_INVALID":        ErrReactionInvalid,
+	"REACTION_EMPTY":          ErrReactionInvalid,
+	"REACTIONS_TOO_MANY":      ErrReactionsTooMany,
 }
 
 // RefusedError is a Telegram refusal this layer names: Kind is one of ErrPeerInvalid… ErrProtectedContent, Err the

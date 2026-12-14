@@ -126,18 +126,27 @@ func (s *Service) Read(ctx context.Context, c Caller, ref string, before, limit 
 			return "", err
 		}
 		s.markProtected(ctx, l, ch.peer, page.Messages)
+		readOut, marks, err := s.readMarks(ctx, l, ch)
+		if err != nil {
+			return "", err
+		}
 		head := struct {
 			Chat       chatRef `json:"chat"`
 			Order      string  `json:"order"`
 			Times      string  `json:"times"`
 			ReadStatus string  `json:"read_status"`
+			ReadMarks  string  `json:"read_marks,omitempty"`
 			Older      string  `json:"older,omitempty"`
 		}{Chat: chatRef{Ref: ch.ref, Kind: ch.kind, Title: ch.title}, Order: "oldest first", Times: "Europe/Warsaw",
-			ReadStatus: "unchanged: reading does not mark messages read"}
+			ReadStatus: "unchanged: reading does not mark messages read", ReadMarks: marks}
 		items := make([]message, 0, len(page.Messages))
 		oldest := 0
 		for _, msg := range slices.Backward(page.Messages) {
 			if m, ok := s.message(msg, page.Entities, l.self); ok {
+				if m.FromMe && marks != "" && msg.Kind == tglite.MessageRegular {
+					read := msg.ID <= readOut
+					m.Read = &read
+				}
 				items = append(items, m)
 			}
 			if oldest == 0 || msg.ID < oldest {

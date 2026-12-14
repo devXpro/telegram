@@ -42,6 +42,8 @@ const (
 	DefaultKeyGrace     = 15 * time.Minute // the previous sealing key still opens values this long
 	DefaultSendsPerHour = 10               // sends per person per hour, against loops
 
+	DefaultReactionsPerHour = 30 // reactions set or taken away per person per hour, against loops
+
 	// Login guards, in memory: an hour is the last 60 minutes. A code request Telegram never gets is not counted; one
 	// it refuses (no code went out) counts only for the person; a flood wait counts everywhere.
 	DefaultCodesPerHour    = 5  // login codes asked per person per hour
@@ -112,6 +114,7 @@ type Config struct {
 	// Zero values take the defaults.
 	LoginTTL, IdleStop, DraftTTL, KeyRotate, KeyGrace           time.Duration
 	SendsPerHour, CodesPerHour, CodesPerAccount, CodesPerNumber int
+	ReactionsPerHour                                            int
 	CodesPerModule, WrongCodes, PasswordsPerHour                int
 	MaxClients, ReadBurst, MaxMediaCalls                        int
 	ReadEvery, SendGap                                          time.Duration
@@ -150,6 +153,7 @@ type person struct {
 	live      *live
 	drafts    map[string]*draft
 	sends     []time.Time // sends of the last hour
+	reactions []time.Time // reactions of the last hour
 	codes     []time.Time // login codes asked in the last hour
 	passwords []time.Time // cloud password tries of the last hour
 	// fail is why the last Telegram call failed, "" after one that worked: for the status.
@@ -206,6 +210,7 @@ func New(cfg Config) (*Service, error) {
 		{&cfg.CodesPerModule, DefaultCodesPerModule}, {&cfg.WrongCodes, DefaultWrongCodes},
 		{&cfg.PasswordsPerHour, DefaultPasswordsPerHour}, {&cfg.MaxClients, DefaultMaxClients},
 		{&cfg.ReadBurst, DefaultReadBurst}, {&cfg.MaxMediaCalls, DefaultMaxMediaCalls},
+		{&cfg.ReactionsPerHour, DefaultReactionsPerHour},
 	}
 	for _, n := range counts {
 		if *n.v <= 0 {
@@ -297,6 +302,7 @@ func (s *Service) Sweep() {
 			}
 		}
 		p.sends = recent(p.sends, now)
+		p.reactions = recent(p.reactions, now)
 		p.codes = recent(p.codes, now)
 		p.passwords = recent(p.passwords, now)
 		for peer, at := range p.sentAt { // on the real clock, as sendTurn

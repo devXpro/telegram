@@ -80,6 +80,28 @@ type dialog struct {
 	// noforwardsMy and noforwardsPeer: a private chat restricts saving content, set by the account or by the
 	// other user (userFull's noforwards_my_enabled, noforwards_peer_enabled).
 	noforwardsMy, noforwardsPeer bool
+	// readOut is read_outbox_max_id, the top message when unset; readDates are when the other user read the
+	// account's messages (a private chat), hideRead hides them; readers are who of a group read which message,
+	// tooBig makes the group too big for that.
+	readOut   *int
+	readDates map[int]int
+	hideRead  bool
+	readers   map[int][]reader
+	tooBig    bool
+	// reactions are the reactions the chat allows; nil allows every one.
+	reactions []string
+}
+
+// reader is a member of a group who read a message.
+type reader struct {
+	user int64
+	date int
+}
+
+// reaction is one reaction on a message: its emoji and how many others chose it.
+type reaction struct {
+	emoji  string
+	others int
 }
 
 func (d *dialog) top() *message {
@@ -117,6 +139,8 @@ type message struct {
 	action     *tl.Object // a service message's action
 	editDate   int        // when it was last edited, 0 if never
 	entities   []*tl.Object
+	reactions  []reaction // others' reactions
+	mine       string     // the account's own reaction, "" for none
 }
 
 // Msg adjusts a message Say adds.
@@ -487,6 +511,77 @@ func (t *Telegram) Sent() []Sent {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return slices.Clone(t.sent)
+}
+
+// ReadOutbox sets the other side's read mark of account a's dialog with peer: messages up to maxID are read.
+func (t *Telegram) ReadOutbox(a *Account, peer tglite.Peer, maxID int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	a.dialog(peer).readOut = &maxID
+}
+
+// ReadAt records when the other user of a private chat read account a's message id; hidden hides read times.
+func (t *Telegram) ReadAt(a *Account, peer tglite.Peer, id int, at time.Time, hidden bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	d := a.dialog(peer)
+	if d.readDates == nil {
+		d.readDates = map[int]int{}
+	}
+	d.readDates[id], d.hideRead = int(at.Unix()), hidden
+}
+
+// ReadBy records that user u of a group read account a's message id at at.
+func (t *Telegram) ReadBy(a *Account, peer tglite.Peer, id int, u *User, at time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	d := a.dialog(peer)
+	if d.readers == nil {
+		d.readers = map[int][]reader{}
+	}
+	d.readers[id] = append(d.readers[id], reader{user: u.ID, date: int(at.Unix())})
+}
+
+// TooBig makes account a's group with peer too big for read receipts.
+func (t *Telegram) TooBig(a *Account, peer tglite.Peer) {
+	t.mu.Lock()
+	a.dialog(peer).tooBig = true
+	t.mu.Unlock()
+}
+
+// AllowReactions limits the reactions of account a's chat with peer to emojis.
+func (t *Telegram) AllowReactions(a *Account, peer tglite.Peer, emojis ...string) {
+	t.mu.Lock()
+	a.dialog(peer).reactions = emojis
+	t.mu.Unlock()
+}
+
+// React adds others' reaction emoji, n times, to account a's message id with peer.
+func (t *Telegram) React(a *Account, peer tglite.Peer, id int, emoji string, n int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if m := a.dialog(peer).find(id); m != nil {
+		m.reactions = append(m.reactions, reaction{emoji: emoji, others: n})
+	}
+}
+
+// MyReaction returns account a's own reaction to its message id with peer, "" for none.
+func (t *Telegram) MyReaction(a *Account, peer tglite.Peer, id int) string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if m := a.dialog(peer).find(id); m != nil {
+		return m.mine
+	}
+	return ""
+}
+
+func (d *dialog) find(id int) *message {
+	for _, m := range d.messages {
+		if m.id == id {
+			return m
+		}
+	}
+	return nil
 }
 
 // Edits returns the edits applied so far.
