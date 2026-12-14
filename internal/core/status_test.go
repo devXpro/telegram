@@ -270,7 +270,7 @@ func TestReactLimit(t *testing.T) {
 	w.react(w.bobRef, w.first, "❤️")
 	code, words := w.reactRefused(w.bobRef, w.first, "🔥")
 	require.Equal(t, "reaction_limit", code)
-	require.Contains(t, words, "2 reactions were set through the assistant in the last hour")
+	require.Contains(t, words, "2 reactions and pins were made through the assistant in the last hour")
 	w.send(w.prepare(w.bobRef, "still fine", nil))
 	w.clk.Advance(time.Hour)
 	w.react(w.bobRef, w.first, "🔥")

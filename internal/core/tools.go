@@ -216,6 +216,8 @@ type Draft struct {
 	Chat    string // the chat's ref
 	Text    string // the message, or the attachment's caption
 	ReplyTo int
+	// Topic is the forum topic to write into, its id from telegram_topics; 0 for none.
+	Topic int
 	// NoPreview sends a text without a link preview (link_preview false).
 	NoPreview bool
 	// Attach is the attachment, nil for none.
@@ -228,16 +230,25 @@ type draft struct {
 	chat      *chat
 	text      string
 	replyTo   int
+	topic     int    // the forum topic it goes into, 0 for none
+	topicName string // its title, for the draft
 	noPreview bool
 	att       *attachment
 	randomID  int64 // sent with the message: a send repeated after a lost answer is not doubled
 	made      time.Time
-	// edit is the id of the message an edit draft changes, 0 for a draft of a new message (edit.go).
-	edit int
+	kind      draftKind
+	// msg is the id of the message an edit or a deletion draft acts on (edit.go, delete.go).
+	msg int
 	// old is the edited message's text when the edit draft was made, invert its invert_media flag.
 	old     string
-	oldEdit time.Time // the edited message's edit date when the draft was made, zero if it was never edited
+	oldEdit time.Time // the message's edit date when the draft was made, zero if it was never edited
 	invert  bool
+	// everyone deletes for everyone (a deletion draft).
+	everyone bool
+	// from, fwd and dropAuthor are a forward draft's source chat, messages and copies-without-author flag.
+	from       *chat
+	fwd        []fwdItem
+	dropAuthor bool
 }
 
 func randomID() int64 {
@@ -258,6 +269,8 @@ func (s *Service) Prepare(ctx context.Context, c Caller, in Draft) (string, erro
 		return "", &Error{Code: "empty", Words: "The message has no text."}
 	case utf8.RuneCountInString(text) > limit:
 		return "", &Error{Code: "too_long", Words: fmt.Sprintf("%s has at most %d characters.", what, limit)}
+	case in.Topic < 0:
+		return "", &Error{Code: "bad_topic", Words: "topic is a topic id from telegram_topics."}
 	case in.ReplyTo < 0:
 		return "", &Error{Code: "bad_reply", Words: "reply_to is a message id from telegram_read."}
 	case hasTags(text):
@@ -281,7 +294,12 @@ func (s *Service) Prepare(ctx context.Context, c Caller, in Draft) (string, erro
 			}
 		}
 		d := &draft{id: "d_" + strings.ToLower(rand.Text()[:10]), chat: ch, text: text, replyTo: in.ReplyTo,
-			noPreview: in.NoPreview && att == nil, att: att, randomID: randomID(), made: s.now()}
+			noPreview: in.NoPreview && att == nil, att: att, randomID: randomID(), made: s.now(), topic: in.Topic}
+		if in.Topic > 0 {
+			if d.topicName, err = s.openTopic(ctx, l, ch, in.Topic); err != nil {
+				return "", err
+			}
+		}
 		p.keepDraft(d)
 		return s.draftText(d), nil
 	})
@@ -326,6 +344,8 @@ type Confirm struct {
 	// Chat is the recipient's ref, To their name as the draft shows it.
 	Chat string `json:"chat"`
 	To   string `json:"to"`
+	// Topic is the forum topic as the draft gives it, 0 for none.
+	Topic int `json:"topic,omitempty"`
 	// Text is the text or caption as the draft shows it: an invisible character as ⟦U+…⟧, a literal ⟦ as ⟦U+27E6⟧.
 	Text string `json:"text"`
 	// Attachment is the attachment's identity (attachment.identity), "" for none.
@@ -334,7 +354,7 @@ type Confirm struct {
 
 // confirm is the Confirm that sends d.
 func (d *draft) confirm() Confirm {
-	return Confirm{Draft: d.id, Chat: d.chat.ref, To: reveal(d.chat.title), Text: reveal(d.text),
+	return Confirm{Draft: d.id, Chat: d.chat.ref, To: reveal(d.chat.title), Topic: d.topic, Text: reveal(d.text),
 		Attachment: d.att.identity()}
 }
 
@@ -355,7 +375,8 @@ func (d *draft) mismatch(in Confirm) error {
 	for _, f := range []struct {
 		name      string
 		got, want string
-	}{{"chat", in.Chat, want.Chat}, {"to", in.To, want.To}, {"text", in.Text, want.Text},
+	}{{"chat", in.Chat, want.Chat}, {"to", in.To, want.To},
+		{"topic", strconv.Itoa(in.Topic), strconv.Itoa(want.Topic)}, {"text", in.Text, want.Text},
 		{"attachment", in.Attachment, want.Attachment}} {
 		if f.got != f.want {
 			bad = append(bad, f.name)
@@ -369,7 +390,7 @@ func (d *draft) mismatch(in Confirm) error {
 		verb = "are"
 	}
 	words := fmt.Sprintf("Refused (mismatch): the %s of this call %s not draft %s's, so nothing was sent; the "+
-		"draft stays. Copy chat, to, text and attachment verbatim from the send arguments at the end of the draft's "+
+		"draft stays. Copy chat, to, topic, text and attachment verbatim from the send arguments at the end of the draft's "+
 		"answer, and send only what the person said yes to.", strings.Join(bad, ", "), verb, d.id)
 	if in.Text != want.Text && in.Text == d.text {
 		words += " The text was given with its raw characters: give it as the draft shows it, with its ⟦U+…⟧ escapes."
@@ -383,6 +404,10 @@ func (s *Service) draftText(d *draft) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Draft %s, not sent.\nTo: %s (%s, %s)\n", d.id, reveal(d.chat.title), d.chat.kind, d.chat.ref)
 	b.WriteString(hiddenWarning("the recipient's name", d.chat.title))
+	if d.topic > 0 {
+		fmt.Fprintf(&b, "Into the forum topic #%d: %s\n", d.topic, reveal(d.topicName))
+		b.WriteString(hiddenWarning("the topic's name", d.topicName))
+	}
 	if d.replyTo > 0 {
 		fmt.Fprintf(&b, "As a reply to message #%d\n", d.replyTo)
 	}
@@ -413,14 +438,40 @@ func (s *Service) draftText(d *draft) string {
 
 // takeDraft finds the person's draft of a new message in.Draft and checks that the send's arguments are its own.
 func (s *Service) takeDraft(p *person, in Confirm) (*draft, error) {
-	d, _, err := s.take(p, in.Draft, false, func(d *draft) error { return d.mismatch(in) })
+	d, _, err := s.take(p, in.Draft, kindMessage, func(d *draft) error { return d.mismatch(in) })
 	return d, err
 }
 
-// take finds the person's draft id, of a new message or of an edit (edit), and checks it with mismatch; a draft lives
-// DraftTTL. Sends and edits share the hourly limit: at is the send counted, for refund. A refusal leaves the draft as
-// it is and counts nothing.
-func (s *Service) take(p *person, id string, edit bool, mismatch func(*draft) error) (d *draft, at time.Time, err error) {
+// draftKind is what a draft does once the person said yes: send a new message, edit, delete or forward.
+type draftKind uint8
+
+const (
+	kindMessage draftKind = iota
+	kindEdit
+	kindDelete
+	kindForward
+)
+
+// kindTools are the name of each kind of draft and the tools that prepare and apply it.
+var kindTools = map[draftKind]struct{ name, prepare, apply string }{
+	kindMessage: {"new message", "telegram_prepare_message", "telegram_send_prepared"},
+	kindEdit:    {"edit", "telegram_prepare_edit", "telegram_edit_prepared"},
+	kindDelete:  {"deletion", "telegram_prepare_delete", "telegram_delete_prepared"},
+	kindForward: {"forward", "telegram_prepare_forward", "telegram_forward_prepared"},
+}
+
+// article is name with "a" or "an" before it.
+func article(name string) string {
+	if strings.IndexByte("aeiou", name[0]) >= 0 {
+		return "an " + name
+	}
+	return "a " + name
+}
+
+// take finds the person's draft id of kind and checks it with mismatch; a draft lives DraftTTL. Sends, edits,
+// deletions and forwards share the hourly limit: at is the send counted, for refund. A refusal leaves the draft as it
+// is and counts nothing.
+func (s *Service) take(p *person, id string, kind draftKind, mismatch func(*draft) error) (d *draft, at time.Time, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	d = p.drafts[id]
@@ -428,20 +479,16 @@ func (s *Service) take(p *person, id string, edit bool, mismatch func(*draft) er
 		delete(p.drafts, id)
 		d = nil
 	}
+	want := kindTools[kind]
 	switch {
-	case d == nil && edit:
-		return nil, at, &Error{Code: "no_draft", Words: fmt.Sprintf("There is no edit draft %s: drafts live %d minutes "+
-			"and are applied once. Prepare the edit again with telegram_prepare_edit.", id,
-			int(s.cfg.DraftTTL.Minutes()))}
 	case d == nil:
-		return nil, at, &Error{Code: "no_draft", Words: fmt.Sprintf("There is no draft %s: drafts live %d minutes and "+
-			"are sent once. Prepare the message again with telegram_prepare_message.", id, int(s.cfg.DraftTTL.Minutes()))}
-	case d.edit != 0 && !edit:
-		return nil, at, &Error{Code: "wrong_draft", Words: "Draft " + id + " is an edit of a sent message, not a new " +
-			"message: nothing was sent. Apply it with telegram_edit_prepared, after the person's yes."}
-	case d.edit == 0 && edit:
-		return nil, at, &Error{Code: "wrong_draft", Words: "Draft " + id + " is a new message, not an edit: nothing was " +
-			"changed. Send it with telegram_send_prepared, after the person's yes."}
+		return nil, at, &Error{Code: "no_draft", Words: fmt.Sprintf("There is no %s draft %s: drafts live %d minutes "+
+			"and are used once. Prepare it again with %s.", want.name, id, int(s.cfg.DraftTTL.Minutes()), want.prepare)}
+	case d.kind != kind:
+		got := kindTools[d.kind]
+		return nil, at, &Error{Code: "wrong_draft", Words: fmt.Sprintf("Draft %s is %s draft, not %s draft: "+
+			"nothing was done. Use %s for it, after the person's yes.", id, article(got.name), article(want.name),
+			got.apply)}
 	}
 	if err := mismatch(d); err != nil {
 		return nil, at, err
@@ -491,7 +538,8 @@ func (s *Service) Send(ctx context.Context, c Caller, in Confirm) (string, error
 		if err := s.sendTurn(ctx, p, d.chat.peer); err != nil {
 			return "", err
 		}
-		out := tglite.Outgoing{Text: d.text, ReplyTo: d.replyTo, NoPreview: d.noPreview, RandomID: d.randomID}
+		out := tglite.Outgoing{Text: d.text, ReplyTo: d.replyTo, Topic: d.topic, NoPreview: d.noPreview,
+			RandomID: d.randomID}
 		var sent tglite.Sent
 		if d.att != nil {
 			sent, err = s.sendAttached(ctx, p, l, d, out)

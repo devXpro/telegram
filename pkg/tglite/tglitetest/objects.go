@@ -146,6 +146,28 @@ func objOf(o *tl.Object, name string) *tl.Object {
 	return v
 }
 
+func intsOf(o *tl.Object, name string) []int {
+	l, _ := o.List(name)
+	out := make([]int, 0, len(l))
+	for _, v := range l {
+		if x, ok := v.(int32); ok {
+			out = append(out, int(x))
+		}
+	}
+	return out
+}
+
+func longsOf(o *tl.Object, name string) []int64 {
+	l, _ := o.List(name)
+	out := make([]int64, 0, len(l))
+	for _, v := range l {
+		if x, ok := v.(int64); ok {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
 func objsOf(o *tl.Object, name string) []*tl.Object {
 	l, _ := o.List(name)
 	out := make([]*tl.Object, 0, len(l))

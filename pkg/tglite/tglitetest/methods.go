@@ -92,6 +92,16 @@ func (t *Telegram) handle(key *authKey, dc int, req *tl.Object) (tl.Value, error
 		return t.getReadParticipants(a, req)
 	case "messages.sendReaction":
 		return t.sendReaction(a, req)
+	case "messages.deleteMessages":
+		return t.deleteMessages(a, req)
+	case "channels.deleteMessages":
+		return t.deleteChannelMessages(a, req)
+	case "messages.forwardMessages":
+		return t.forward(a, req)
+	case "messages.updatePinnedMessage":
+		return t.pin(a, req)
+	case "messages.getForumTopics":
+		return t.getForumTopics(a, req)
 	case "messages.readHistory":
 		return t.readHistory(a, req)
 	case "channels.readHistory":
@@ -320,6 +330,9 @@ func chatObject(c *Chat) *tl.Object {
 	if c.NoForwards {
 		o.Fields = append(o.Fields, tl.F("noforwards", true))
 	}
+	if c.Forum {
+		o.Fields = append(o.Fields, tl.F("forum", true))
+	}
 	return o
 }
 
@@ -388,8 +401,18 @@ func (t *Telegram) messageObject(m *message) *tl.Object {
 	if m.from != nil {
 		o.Fields = append(o.Fields, tl.F("from_id", peerObject(*m.from)))
 	}
-	if m.replyTo != 0 {
+	switch {
+	case m.topic != 0 && (m.replyTo == 0 || m.replyTo == m.topic):
+		o.Fields = append(o.Fields, tl.F("reply_to", tl.Obj("messageReplyHeader", tl.F("forum_topic", true),
+			tl.F("reply_to_msg_id", m.topic))))
+	case m.topic != 0:
+		o.Fields = append(o.Fields, tl.F("reply_to", tl.Obj("messageReplyHeader", tl.F("forum_topic", true),
+			tl.F("reply_to_msg_id", m.replyTo), tl.F("reply_to_top_id", m.topic))))
+	case m.replyTo != 0:
 		o.Fields = append(o.Fields, tl.F("reply_to", tl.Obj("messageReplyHeader", tl.F("reply_to_msg_id", m.replyTo))))
+	}
+	if m.pinned {
+		o.Fields = append(o.Fields, tl.F("pinned", true))
 	}
 	if m.fwdName != "" {
 		o.Fields = append(o.Fields, tl.F("fwd_from", tl.Obj("messageFwdHeader", tl.F("from_name", m.fwdName),
@@ -771,6 +794,27 @@ func (t *Telegram) send(a *Account, req *tl.Object, media bool) (tl.Value, error
 	if rt := objOf(req, "reply_to"); rt.Is("inputReplyToMessage") {
 		s.ReplyTo = intOf(rt, "reply_to_msg_id")
 		m.replyTo = s.ReplyTo
+		s.Topic = intOf(rt, "top_msg_id")
+		if s.Topic == 0 {
+			if c := t.channels[d.peer.ID]; d.peer.Kind == tglite.PeerChannel && c != nil && c.topicOf(s.ReplyTo) != nil {
+				s.Topic = s.ReplyTo
+			} else if r := d.find(s.ReplyTo); r != nil {
+				s.Topic = r.topic
+			}
+		}
+		if s.Topic != 0 {
+			c := t.channels[d.peer.ID]
+			tp := c.topicOf(s.Topic)
+			switch {
+			case d.peer.Kind != tglite.PeerChannel || c == nil || !c.Forum || tp == nil:
+				a.nextMsg--
+				return nil, tgerr.New(400, "TOPIC_ID_INVALID")
+			case tp.closed:
+				a.nextMsg--
+				return nil, tgerr.New(400, "TOPIC_CLOSED")
+			}
+		}
+		m.topic = s.Topic
 	}
 	if media {
 		if err := t.sendMedia(objOf(req, "media"), m, &s); err != nil {
@@ -835,6 +879,187 @@ func (m *message) reactionObject() *tl.Object {
 		return nil
 	}
 	return tl.Obj("messageReactions", tl.F("results", results))
+}
+
+func (c *Chat) topicOf(id int) *topic {
+	if c == nil {
+		return nil
+	}
+	for i := range c.topics {
+		if c.topics[i].id == id {
+			return &c.topics[i]
+		}
+	}
+	return nil
+}
+
+func affected() *tl.Object {
+	return tl.Obj("messages.affectedMessages", tl.F("pts", 1), tl.F("pts_count", 1))
+}
+
+// remove deletes message id from d.
+func (d *dialog) remove(id int) {
+	d.messages = slices.DeleteFunc(d.messages, func(m *message) bool { return m.id == id })
+}
+
+func (t *Telegram) deleteMessages(a *Account, req *tl.Object) (tl.Value, error) {
+	revoke := flagOf(req, "revoke")
+	for _, id := range intsOf(req, "id") {
+		for _, d := range a.dialogs {
+			if d.peer.Kind == tglite.PeerChannel {
+				continue
+			}
+			m := d.find(id)
+			if m == nil {
+				continue
+			}
+			if revoke && !m.out && d.peer.Kind == tglite.PeerChat {
+				return nil, tgerr.New(403, "MESSAGE_DELETE_FORBIDDEN")
+			}
+			d.remove(id)
+			t.deleted = append(t.deleted, Deleted{Account: a.User.ID, Peer: d.peer, ID: id, ForEveryone: revoke})
+		}
+	}
+	return affected(), nil
+}
+
+func (t *Telegram) deleteChannelMessages(a *Account, req *tl.Object) (tl.Value, error) {
+	d, err := t.dialogOf(a, objOf(req, "channel"))
+	if err != nil {
+		return nil, err
+	}
+	c := t.channels[d.peer.ID]
+	for _, id := range intsOf(req, "id") {
+		m := d.find(id)
+		if m == nil {
+			continue
+		}
+		if !m.out && !c.Creator {
+			return nil, tgerr.New(403, "MESSAGE_DELETE_FORBIDDEN")
+		}
+		d.remove(id)
+		t.deleted = append(t.deleted, Deleted{Account: a.User.ID, Peer: d.peer, ID: id, ForEveryone: true})
+	}
+	return affected(), nil
+}
+
+func (t *Telegram) forward(a *Account, req *tl.Object) (tl.Value, error) {
+	from, err := t.dialogOf(a, objOf(req, "from_peer"))
+	if err != nil {
+		return nil, err
+	}
+	to, err := t.dialogOf(a, objOf(req, "to_peer"))
+	if err != nil {
+		return nil, err
+	}
+	ids, rids := intsOf(req, "id"), longsOf(req, "random_id")
+	if len(ids) == 0 || len(ids) != len(rids) {
+		return nil, tgerr.New(400, "RANDOM_ID_INVALID")
+	}
+	topic := intOf(req, "top_msg_id")
+	if to.peer.Kind == tglite.PeerChannel {
+		if c := t.channels[to.peer.ID]; c.Broadcast && !c.Creator {
+			return nil, tgerr.New(403, "CHAT_WRITE_FORBIDDEN")
+		} else if topic != 0 && c.topicOf(topic) == nil {
+			return nil, tgerr.New(400, "TOPIC_ID_INVALID")
+		}
+	}
+	var srcs []*message
+	for i, id := range ids {
+		m := from.find(id)
+		switch {
+		case m == nil || m.action != nil:
+			return nil, tgerr.New(400, "MESSAGE_ID_INVALID")
+		case m.noForwards || t.chatNoForwards(from.peer):
+			return nil, tgerr.New(400, "CHAT_FORWARDS_RESTRICTED")
+		case a.randomIDs[rids[i]] != 0:
+			return nil, tgerr.New(400, "RANDOM_ID_DUPLICATE")
+		}
+		srcs = append(srcs, m)
+	}
+	self := a.Peer()
+	var upds []*tl.Object
+	for i, src := range srcs {
+		a.nextMsg++
+		m := &message{id: a.nextMsg, out: true, peer: to.peer, from: &self, date: int(t.now().Unix()), text: src.text,
+			media: src.media, file: src.file, fileFlags: src.fileFlags, topic: topic}
+		if !flagOf(req, "drop_author") {
+			m.fwdName = "someone"
+			switch {
+			case src.from == nil && !src.out && from.peer.Kind == tglite.PeerUser && t.users[from.peer.ID] != nil:
+				m.fwdName = t.users[from.peer.ID].FirstName
+			case src.from != nil && t.users[src.from.ID] != nil:
+				m.fwdName = t.users[src.from.ID].FirstName
+			case src.out:
+				m.fwdName = a.User.FirstName
+			}
+		}
+		to.messages = append(to.messages, m)
+		a.randomIDs[rids[i]] = m.id
+		t.forwarded = append(t.forwarded, Forward{Account: a.User.ID, From: from.peer, To: to.peer, ID: src.id,
+			NewID: m.id, DropAuthor: flagOf(req, "drop_author"), Topic: topic, RandomID: rids[i]})
+		upds = append(upds, tl.Obj("updateMessageID", tl.F("id", m.id), tl.F("random_id", rids[i])))
+	}
+	users, chats := t.entities(a, []tglite.Peer{from.peer, to.peer, self})
+	return tl.Obj("updates", tl.F("updates", upds), tl.F("users", users), tl.F("chats", chats),
+		tl.F("date", int(t.now().Unix())), tl.F("seq", 0)), nil
+}
+
+// chatNoForwards reports a group's or channel's "Restrict saving content".
+func (t *Telegram) chatNoForwards(p tglite.Peer) bool {
+	switch p.Kind {
+	case tglite.PeerChat:
+		return t.chats[p.ID] != nil && t.chats[p.ID].NoForwards
+	case tglite.PeerChannel:
+		return t.channels[p.ID] != nil && t.channels[p.ID].NoForwards
+	}
+	return false
+}
+
+func (t *Telegram) pin(a *Account, req *tl.Object) (tl.Value, error) {
+	d, err := t.dialogOf(a, objOf(req, "peer"))
+	if err != nil {
+		return nil, err
+	}
+	if d.peer.Kind == tglite.PeerChannel && !t.channels[d.peer.ID].Creator {
+		return nil, tgerr.New(400, "CHAT_ADMIN_REQUIRED")
+	}
+	m := d.find(intOf(req, "id"))
+	if m == nil || m.action != nil {
+		return nil, tgerr.New(400, "MESSAGE_ID_INVALID")
+	}
+	unpin := flagOf(req, "unpin")
+	if m.pinned == !unpin {
+		return nil, tgerr.New(400, "MESSAGE_NOT_MODIFIED")
+	}
+	m.pinned = !unpin
+	t.pins = append(t.pins, Pinned{Peer: d.peer, ID: m.id, Unpin: unpin, Silent: flagOf(req, "silent")})
+	users, chats := t.entities(a, []tglite.Peer{d.peer})
+	return tl.Obj("updates", tl.F("updates", []*tl.Object{}), tl.F("users", users), tl.F("chats", chats),
+		tl.F("date", int(t.now().Unix())), tl.F("seq", 0)), nil
+}
+
+func (t *Telegram) getForumTopics(a *Account, req *tl.Object) (tl.Value, error) {
+	d, err := t.dialogOf(a, objOf(req, "peer"))
+	if err != nil {
+		return nil, err
+	}
+	c := t.channels[d.peer.ID]
+	if d.peer.Kind != tglite.PeerChannel || c == nil || !c.Forum {
+		return nil, tgerr.New(400, "CHANNEL_FORUM_MISSING")
+	}
+	topics := []*tl.Object{}
+	for _, tp := range slices.Backward(c.topics) {
+		o := Object("forumTopic", tl.F("id", tp.id), tl.F("title", tp.title), tl.F("peer", peerObject(d.peer)),
+			tl.F("from_id", peerObject(a.Peer())), tl.F("notify_settings", Object("peerNotifySettings")))
+		if tp.closed {
+			o.Fields = append(o.Fields, tl.F("closed", true))
+		}
+		topics = append(topics, o)
+	}
+	users, chats := t.entities(a, []tglite.Peer{d.peer})
+	return tl.Obj("messages.forumTopics", tl.F("count", len(topics)), tl.F("topics", topics),
+		tl.F("messages", []*tl.Object{}), tl.F("chats", chats), tl.F("users", users), tl.F("pts", 1)), nil
 }
 
 // readWindow is how long Telegram keeps read times and read receipts: 7 days.

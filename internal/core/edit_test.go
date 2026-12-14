@@ -193,7 +193,7 @@ func TestEditArgumentsMustMatch(t *testing.T) {
 	// An edit draft cannot be sent as a new message, nor a message draft applied as an edit.
 	_, err := w.svc.Send(w.ctx(), w.c, core.Confirm{Draft: in.Draft, Chat: in.Chat, To: in.To, Text: in.Text})
 	require.Equal(t, "wrong_draft", refusal(t, err))
-	require.Contains(t, err.Error(), "is an edit of a sent message, not a new message: nothing was sent")
+	require.Contains(t, err.Error(), "is an edit draft, not a new message draft: nothing was done")
 	require.Empty(t, w.fake.Sent())
 	msg := w.prepare(w.bobRef, "new", nil)
 	c := confirm(t, msg)

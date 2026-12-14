@@ -45,6 +45,15 @@ type Chat struct {
 	Broadcast      bool // a channel; a supergroup otherwise
 	Creator        bool // the accounts created it: they may post in a channel
 	NoForwards     bool // "Restrict saving content"
+	Forum          bool // a supergroup with topics (AddTopic)
+	topics         []topic
+}
+
+// topic is a forum topic of a supergroup: its id is the id of the service message that opened it.
+type topic struct {
+	id     int
+	title  string
+	closed bool
 }
 
 // Peer is the chat as a peer, without its access hash.
@@ -139,6 +148,8 @@ type message struct {
 	action     *tl.Object // a service message's action
 	editDate   int        // when it was last edited, 0 if never
 	entities   []*tl.Object
+	topic      int        // the forum topic it is in, 0 for none (or General)
+	pinned     bool       // pinned in its chat
 	reactions  []reaction // others' reactions
 	mine       string     // the account's own reaction, "" for none
 }
@@ -176,6 +187,33 @@ func At(when time.Time) Msg { return func(m *message) { m.date = int(when.Unix()
 // Entities sets the message's formatting entities (messageEntity* objects).
 func Entities(ents ...*tl.Object) Msg { return func(m *message) { m.entities = ents } }
 
+// Deleted is a deletion the fake received and applied.
+type Deleted struct {
+	Account     int64
+	Peer        tglite.Peer
+	ID          int
+	ForEveryone bool
+}
+
+// Forward is a forward the fake received and applied: one per message.
+type Forward struct {
+	Account    int64
+	From, To   tglite.Peer
+	ID         int // the message forwarded
+	NewID      int // the new message in To
+	DropAuthor bool
+	Topic      int
+	RandomID   int64
+}
+
+// Pinned is a pin or unpin the fake received and applied.
+type Pinned struct {
+	Peer   tglite.Peer
+	ID     int
+	Unpin  bool
+	Silent bool
+}
+
 // Edited is an edit the fake received from a client (messages.editMessage) and applied.
 type Edited struct {
 	Account     int64
@@ -193,6 +231,7 @@ type Sent struct {
 	ID        int // the message's id
 	Text      string
 	ReplyTo   int
+	Topic     int // the forum topic it went into (top_msg_id, or the reply target when that opened a topic)
 	NoWebpage bool
 	RandomID  int64
 	// Media is how the media came: "" (none), "photo_url", "document_url", "uploaded_photo", "uploaded_document",
@@ -258,6 +297,9 @@ type Telegram struct {
 	calls       []string
 	sent        []Sent
 	edits       []Edited
+	deleted     []Deleted
+	forwarded   []Forward
+	pins        []Pinned
 	files       map[int64]*File
 	uploads     map[int64]*upload
 	exports     map[int64]*export
@@ -512,6 +554,45 @@ func (t *Telegram) Sent() []Sent {
 	defer t.mu.Unlock()
 	return slices.Clone(t.sent)
 }
+
+// Deletions returns the deletions applied so far.
+func (t *Telegram) Deletions() []Deleted {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return slices.Clone(t.deleted)
+}
+
+// Forwards returns the forwards applied so far.
+func (t *Telegram) Forwards() []Forward {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return slices.Clone(t.forwarded)
+}
+
+// Pins returns the pins and unpins applied so far.
+func (t *Telegram) Pins() []Pinned {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return slices.Clone(t.pins)
+}
+
+// AddTopic opens a topic in the forum supergroup c of account a (the group becomes a forum): a service message
+// whose id is the topic's.
+func (t *Telegram) AddTopic(a *Account, c *Chat, title string) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	c.Forum = true
+	d := a.dialog(c.Peer())
+	a.nextMsg++
+	m := &message{id: a.nextMsg, peer: c.Peer(), date: int(t.now().Unix()), action: Object("messageActionTopicCreate",
+		tl.F("title", title), tl.F("icon_color", 0))}
+	d.messages = append(d.messages, m)
+	c.topics = append(c.topics, topic{id: m.id, title: title})
+	return m.id
+}
+
+// InTopic puts a message Say adds into forum topic id.
+func InTopic(id int) Msg { return func(m *message) { m.topic = id } }
 
 // ReadOutbox sets the other side's read mark of account a's dialog with peer: messages up to maxID are read.
 func (t *Telegram) ReadOutbox(a *Account, peer tglite.Peer, maxID int) {

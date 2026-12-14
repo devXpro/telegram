@@ -25,7 +25,8 @@ type Invoker interface {
 // refusals this layer names: *RefusedError (errors.Is with ErrPeerInvalid, ErrNoAccess, ErrMessageInvalid,
 // ErrReplyInvalid, ErrWriteForbidden, ErrContentRejected, ErrProtectedContent, ErrEditExpired, ErrNotAuthor,
 // ErrNotModified, ErrReadDateHidden, ErrNotReadYet, ErrReadTooOld, ErrChatTooBig, ErrReactionInvalid,
-// ErrReactionsTooMany), *UnknownPeerError, and Send's own.
+// ErrReactionsTooMany, ErrDeleteForbidden, ErrNotForum, ErrTopicClosed), *UnknownPeerError, and Send's and
+// Delete's own.
 // Other Telegram refusals stay *tgerr.Error. No error carries a text, a name or a phone number.
 type Messenger struct {
 	inv   Invoker
@@ -93,6 +94,13 @@ var (
 	ErrReactionInvalid = errors.New("tglite: the reaction is not allowed here")
 	// ErrReactionsTooMany: the message has as many different reactions as it may (REACTIONS_TOO_MANY).
 	ErrReactionsTooMany = errors.New("tglite: the message has too many different reactions")
+	// ErrDeleteForbidden: the person may not delete this message, or not for everyone (MESSAGE_DELETE_FORBIDDEN).
+	ErrDeleteForbidden = errors.New("tglite: deleting this message is not allowed")
+	// ErrNotForum: the group has no topics (CHANNEL_FORUM_MISSING), or the topic is not one of it
+	// (TOPIC_ID_INVALID).
+	ErrNotForum = errors.New("tglite: no such forum topic")
+	// ErrTopicClosed: the forum topic is closed (TOPIC_CLOSED).
+	ErrTopicClosed = errors.New("tglite: the forum topic is closed")
 )
 
 // refusals maps Telegram's error types to the refusals above.
@@ -170,6 +178,12 @@ var refusals = map[string]error{
 	"REACTION_INVALID":        ErrReactionInvalid,
 	"REACTION_EMPTY":          ErrReactionInvalid,
 	"REACTIONS_TOO_MANY":      ErrReactionsTooMany,
+
+	"MESSAGE_DELETE_FORBIDDEN": ErrDeleteForbidden,
+	"CHANNEL_FORUM_MISSING":    ErrNotForum,
+	"TOPIC_ID_INVALID":         ErrNotForum,
+	"TOPIC_CLOSED":             ErrTopicClosed,
+	"PIN_RESTRICTED":           ErrWriteForbidden,
 }
 
 // RefusedError is a Telegram refusal this layer names: Kind is one of ErrPeerInvalid… ErrProtectedContent, Err the

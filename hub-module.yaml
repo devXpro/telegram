@@ -5,8 +5,8 @@ contract: 1
 id: telegram
 name: Telegram
 description: >-
-  Your own Telegram in your assistant: read, search, open photos and files, see who read your messages, react,
-  and send or edit what you said yes to. Each person sees only their own.
+  Your own Telegram in your assistant: read, open files, see who read your messages, react, pin, and send, edit,
+  forward or delete what you said yes to. Each person sees only their own.
 version: "1.2.0"
 http:
   port: 8080
@@ -28,6 +28,10 @@ tools:
   - name: telegram_media
     title: Open a Telegram photo or file
     description: A message's photo, an image, a thumbnail or a text file; protected media is refused.
+    access: read
+  - name: telegram_topics
+    title: Topics of a Telegram forum group
+    description: The topics of a forum group, with their ids to write or forward into.
     access: read
   - name: telegram_read_status
     title: Who read your Telegram message
@@ -54,6 +58,30 @@ tools:
     description: >-
       Edits the message once, as the draft the person said yes to; the call carries the chat, message and new
       text, and the person's approval of it is the yes, so never set it to "always allow".
+    access: write
+  - name: telegram_prepare_delete
+    title: Prepare deleting your Telegram message
+    description: A draft of deleting one of your own messages, for everyone or only for you; nothing is deleted.
+    access: write
+  - name: telegram_delete_prepared
+    title: Delete a Telegram message as prepared
+    description: >-
+      Deletes the message once, as the draft the person said yes to; it cannot be undone, so never set it to
+      "always allow".
+    access: write
+  - name: telegram_prepare_forward
+    title: Prepare forwarding Telegram messages
+    description: A draft of forwarding up to 10 messages into another chat or topic; nothing is sent.
+    access: write
+  - name: telegram_forward_prepared
+    title: Forward Telegram messages as prepared
+    description: >-
+      Forwards the messages once, as the draft the person said yes to; the call carries where from, what and
+      where to, so never set it to "always allow".
+    access: write
+  - name: telegram_pin
+    title: Pin or unpin a Telegram message
+    description: Pins for everyone in the chat, silently unless asked to notify, or unpins; at once, no draft.
     access: write
   - name: telegram_react
     title: React to a Telegram message

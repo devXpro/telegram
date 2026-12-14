@@ -96,6 +96,7 @@ type message struct {
 	FromRef   string   `json:"from_ref,omitempty"`
 	Forwarded string   `json:"forwarded_from,omitempty"`
 	ReplyTo   int      `json:"reply_to,omitempty"`
+	Topic     int      `json:"topic,omitempty"` // the forum topic it is in (telegram_topics)
 	Edited    bool     `json:"edited,omitempty"`
 	Action    string   `json:"action,omitempty"` // a service message: "chat add user"
 	Media     *media   `json:"media,omitempty"`
@@ -274,7 +275,8 @@ func (s *Service) message(m tglite.Message, ent tglite.Entities, me self) (messa
 				out.Forwarded = "someone"
 			}
 		}
-		if m.ReplyTo != nil && m.ReplyTo.MsgID != 0 {
+		out.Topic = m.TopicID()
+		if m.ReplyTo != nil && m.ReplyTo.MsgID != 0 && m.ReplyTo.MsgID != out.Topic {
 			out.ReplyTo = m.ReplyTo.MsgID
 		}
 		return out, true

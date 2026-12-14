@@ -359,8 +359,10 @@ func TestManifestMatchesTheModule(t *testing.T) {
 		names = append(names, tool.Name)
 	}
 	require.Equal(t, []string{"telegram_chats", "telegram_read", "telegram_search", "telegram_media",
-		"telegram_read_status", "telegram_prepare_message", "telegram_send_prepared", "telegram_prepare_edit",
-		"telegram_edit_prepared", "telegram_react", "telegram_mark_read"}, names)
+		"telegram_topics", "telegram_read_status", "telegram_prepare_message", "telegram_send_prepared",
+		"telegram_prepare_edit", "telegram_edit_prepared", "telegram_prepare_delete", "telegram_delete_prepared",
+		"telegram_prepare_forward", "telegram_forward_prepared", "telegram_pin", "telegram_react",
+		"telegram_mark_read"}, names)
 }
 
 func TestInstructions(t *testing.T) {
@@ -467,6 +469,10 @@ func TestPeopleSeeOnlyTheirOwn(t *testing.T) {
 		"telegram_prepare_edit":    {"chat": ref, "message": 1, "text": "hi"},
 		"telegram_read_status":     {"chat": ref, "message": 1},
 		"telegram_react":           {"chat": ref, "message": 1, "emoji": "👍"},
+		"telegram_prepare_delete":  {"chat": ref, "message": 1},
+		"telegram_prepare_forward": {"from": ref, "messages": []int{1}, "to": ref},
+		"telegram_pin":             {"chat": ref, "message": 1},
+		"telegram_topics":          {"chat": ref},
 	} {
 		text, refused := call(t, cs, tool, args)
 		require.True(t, refused, tool)
@@ -591,6 +597,47 @@ func TestReadStatusAndReactOverMCP(t *testing.T) {
 	require.Empty(t, r.fake.MyReaction(a, bob.Peer(), theirs))
 }
 
+// TestDeleteForwardPinOverMCP: a deletion and a forward each go only with their draft's arguments; a pin goes at
+// once; another person of the family reaches none of them.
+func TestDeleteForwardPinOverMCP(t *testing.T) {
+	r := newRig(t, rigOptions{})
+	a := r.fake.AddAccount("+99966 2 0001", "Anna", "Test", "")
+	bob := r.fake.AddUser("Bob", "Builder", false)
+	cat := r.fake.AddUser("Cat", "Owner", false)
+	theirs := r.fake.Say(a, bob.Peer(), bob, "the plan")
+	mine := r.fake.Say(a, bob.Peer(), nil, "oops")
+	r.fake.Say(a, cat.Peer(), cat, "hi")
+	r.connect("per_anna", a)
+	cs := r.mcp("per_anna")
+	ref, catRef := bob.Ref(), cat.Ref()
+	ok(t, cs, "telegram_chats", nil)
+
+	draft := ok(t, cs, "telegram_prepare_delete", map[string]any{"chat": ref, "message": mine, "for_everyone": true})
+	var args map[string]any
+	require.NoError(t, json.Unmarshal([]byte(draft[strings.LastIndexByte(draft, '\n')+1:]), &args), draft)
+	require.Equal(t, "oops", args["text"])
+	_, refused := call(t, r.mcp("per_olga"), "telegram_delete_prepared", args)
+	require.True(t, refused)
+	require.Contains(t, ok(t, cs, "telegram_delete_prepared", args), "Deleted message #"+strconv.Itoa(mine))
+	require.Len(t, r.fake.Deletions(), 1)
+
+	draft = ok(t, cs, "telegram_prepare_forward", map[string]any{"from": ref, "messages": []int{theirs}, "to": catRef})
+	args = nil
+	require.NoError(t, json.Unmarshal([]byte(draft[strings.LastIndexByte(draft, '\n')+1:]), &args), draft)
+	wrong := maps.Clone(args)
+	wrong["chat"] = ref
+	_, refused = call(t, cs, "telegram_forward_prepared", wrong)
+	require.True(t, refused)
+	require.Empty(t, r.fake.Forwards())
+	require.Contains(t, ok(t, cs, "telegram_forward_prepared", args), "Forwarded 1 message(s)")
+	require.Len(t, r.fake.Forwards(), 1)
+
+	require.Contains(t, ok(t, cs, "telegram_pin", map[string]any{"chat": ref, "message": theirs}), `"done":"pinned"`)
+	require.True(t, r.fake.Pins()[0].Silent)
+	_, refused = call(t, r.mcp("per_olga"), "telegram_pin", map[string]any{"chat": ref, "message": theirs})
+	require.True(t, refused)
+}
+
 // sendArgs are the arguments of telegram_send_prepared as the draft's answer gives them, on its last line.
 func sendArgs(t *testing.T, draft string) map[string]any {
 	t.Helper()
@@ -632,7 +679,7 @@ func TestSendBindsTheYes(t *testing.T) {
 		Required   []string       `json:"required"`
 	}
 	require.NoError(t, json.Unmarshal(raw, &schema))
-	require.ElementsMatch(t, []string{"draft", "chat", "to", "text", "attachment"}, slices.Collect(maps.Keys(schema.Properties)))
+	require.ElementsMatch(t, []string{"draft", "chat", "to", "topic", "text", "attachment"}, slices.Collect(maps.Keys(schema.Properties)))
 	require.ElementsMatch(t, []string{"draft", "chat", "to"}, schema.Required)
 	require.Contains(t, tools["telegram_send_prepared"].Description, "verbatim")
 	require.Contains(t, tools["telegram_send_prepared"].Description, "⟦U+…⟧ escapes")
@@ -644,6 +691,11 @@ func TestSendBindsTheYes(t *testing.T) {
 	require.ElementsMatch(t, []string{"draft", "chat", "to", "message", "old", "text"}, slices.Collect(maps.Keys(schema.Properties)))
 	require.ElementsMatch(t, []string{"draft", "chat", "to", "message"}, schema.Required)
 	require.Contains(t, tools["telegram_edit_prepared"].Description, "verbatim")
+	for _, name := range []string{"telegram_delete_prepared", "telegram_forward_prepared"} {
+		require.Contains(t, tools[name].Description, `never set it to "always allow"`, name)
+		i := slices.IndexFunc(m.Tools, func(mt contract.Tool) bool { return mt.Name == name })
+		require.Contains(t, m.Tools[i].Description, `never set it to "always allow"`, name)
+	}
 	for _, name := range []string{"telegram_send_prepared", "telegram_edit_prepared", "telegram_mark_read"} {
 		require.Contains(t, tools[name].Description, `must never be set to "always allow"`, name)
 		i := slices.IndexFunc(m.Tools, func(mt contract.Tool) bool { return mt.Name == name })

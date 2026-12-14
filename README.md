@@ -2,7 +2,7 @@
 
 A [Family Hub](https://github.com/devXpro/family-hub) module: your own Telegram account in your assistant. Each
 person of a family connects their own Telegram and reads, searches, opens photos and files, sees who read their
-messages, reacts, and sends and edits messages through ChatGPT or Claude; nobody else, in the family or outside it, sees it. Connector URL: `https://<hub>/mcp/telegram`. Version
+messages, reacts, pins, and sends, edits, forwards and deletes messages through ChatGPT or Claude; nobody else, in the family or outside it, sees it. Connector URL: `https://<hub>/mcp/telegram`. Version
 1.2.0 (`version` in `hub-module.yaml` and in `cmd/telegram/main.go`).
 
 It is an unofficial Telegram client of its own, light enough for the hub's module builder (2 GiB, 2 CPUs):
@@ -24,11 +24,17 @@ gotd's generated `tg` package (900k lines, about 5 GB to compile) is not part of
 | `telegram_read` | read | A chat's messages (30 by default, at most 100, older ones with `before`): id, time, sender, replies, forwards, media, text. It does **not** mark them read. |
 | `telegram_search` | read | Messages holding some words, in one chat or in all. |
 | `telegram_media` | read | The photo or file of a message, by its media ref (below). |
+| `telegram_topics` | read | The topics of a forum group: their ids, to write or forward into (below). |
 | `telegram_read_status` | read | Whether the other side read one of your own messages: in a private chat also when, in a small group who and when (below). |
 | `telegram_prepare_message` | write | A draft, a new message or a reply, into a chat you already have, with one attachment or none; nothing is sent. It answers with the exact recipient, text and attachment, a draft id and the arguments of the send. |
 | `telegram_send_prepared` | write | Sends a draft once, after the person said yes to it. Its arguments carry the draft's recipient, text and attachment, copied from the draft, and must match it (below). Never set it to "always allow". |
 | `telegram_prepare_edit` | write | A draft of an edit of one of your own sent messages: its new text, or the new caption of its photo or file; nothing changes. It answers with the chat, the message, its old and new text, an edit draft id and the arguments of the edit. |
 | `telegram_edit_prepared` | write | Applies an edit draft once, after the person said yes to it. Its arguments carry the draft's chat, message and new text, and must match it (below). Never set it to "always allow". |
+| `telegram_prepare_delete` | write | A draft of deleting one of your own messages, for everyone or only for you; nothing is deleted. |
+| `telegram_delete_prepared` | write | Deletes as the draft says, once, after the person's yes; it cannot be undone. Never set it to "always allow". |
+| `telegram_prepare_forward` | write | A draft of forwarding up to 10 messages into another chat or a forum topic, with or without "Forwarded from"; nothing is sent. |
+| `telegram_forward_prepared` | write | Forwards as the draft says, once, after the person's yes. Never set it to "always allow". |
+| `telegram_pin` | write | Pins a message for everyone in the chat, silently unless asked to notify, or unpins it; at once, no draft. |
 | `telegram_react` | write | Sets your emoji reaction to a message at once, no draft, replacing yours; an empty emoji takes it away. |
 | `telegram_mark_read` | write | Marks a chat read; the senders then see the read ticks. Only when the person asks. Never set it to "always allow". |
 
@@ -127,6 +133,31 @@ edit date) is never overwritten (`changed`); one that already has the new text c
 send. A broadcast channel's posts have no 48-hour warning. An edit draft cannot be sent as a new message, nor a message draft applied as an edit
 (`wrong_draft`). Edits and sends share the limits below.
 
+**Deleting** one of the person's own messages goes like an edit. `telegram_prepare_delete` takes the chat, the
+message and `for_everyone`: true deletes it for everyone in the chat, false only for the person (the others keep
+it; a supergroup or channel allows only for everyone, refused as `only_for_everyone`). The draft shows the chat,
+the message, its text and for whom, and ends with the arguments of `telegram_delete_prepared` (`draft`, `chat`,
+`to`, `message`, `text`, `for_everyone`), which must all match. The message is read again first: one edited since
+the draft is not deleted (`changed`); one already gone counts as done. Telegram's refusal to delete for everyone
+comes back as `cannot_delete`. A deletion cannot be undone.
+
+**Forwarding** goes through a draft too, since it carries one chat's content into another. `telegram_prepare_forward`
+takes `from` (a chat), `messages` (1 to 10 of its ids), `to` (an existing chat the person can post in), `topic` (a
+forum topic of it) and `drop_author` (copies without "Forwarded from"). Protected content is refused. The draft
+shows where from, where to, and each message with its sender, its lines after `| `; it ends with the arguments of
+`telegram_forward_prepared`: `from`, `from_name`, `chat`, `to`, `topic`, `messages` and `what` (each message's
+sender and first 60 characters), which must all match, so the client's approval dialog shows what goes where. Each
+message goes with a random id: a repeat after a lost answer is not doubled.
+
+**Pinning.** `telegram_pin` pins a message for everyone in the chat, or unpins it (`unpin`), at once, no draft: the
+approval dialog of the call is the yes. It is silent unless `notify`. A group or channel needs the right to pin
+(`cannot_pin`). Pins and reactions share their hourly limit of 30.
+
+**Forum topics.** `telegram_topics` lists a forum group's topics (`id`, `title`, unread count, closed, pinned).
+`telegram_read` gives each message its `topic`. `telegram_prepare_message` takes `topic` to write into one, alone or
+with `reply_to` to answer a message inside it; the draft names the topic, and the send's arguments carry `topic`
+too. A closed or unknown topic is refused (`topic_closed`, `no_topic`).
+
 **Read status.** `telegram_read` gives each of the person's own messages `read`: true once the other side read it
 (in a group: once at least one member did), from the chat's fresh read mark; the answer's `read_marks` says so.
 Saved Messages and channels have none. `telegram_read_status` takes the chat and one of the person's own messages
@@ -143,9 +174,10 @@ reactions an hour per person (`DefaultReactionsPerHour`), apart from sends. Sett
 allow" lets the assistant react without asking: an assistant misled by a message's text could then react on the
 person's behalf, where others see it.
 
-**Never set `telegram_send_prepared`, `telegram_edit_prepared` or `telegram_mark_read` to "always allow"** (in
+**Never set `telegram_send_prepared`, `telegram_edit_prepared`, `telegram_delete_prepared`,
+`telegram_forward_prepared` or `telegram_mark_read` to "always allow"** (in
 Claude, ChatGPT or any MCP client): the client's approval dialog of each call is what binds the person's yes.
-`telegram_prepare_message` and `telegram_prepare_edit` change nothing and may be allowed.
+`telegram_prepare_message`, `telegram_prepare_edit`, `telegram_prepare_delete` and `telegram_prepare_forward` change nothing and may be allowed.
 
 Bigger files go through Telegram: put the file into Saved Messages in Telegram, then send it on by `media_ref`; or
 give an https link (`file_url`).
@@ -159,7 +191,7 @@ Rules the module keeps:
   sending or editing; at most 20 per
   person, at most 3 of them with a file's bytes. A send carries a random id, so a send repeated after a lost answer
   is not sent twice.
-- At most 10 sends and edits an hour per person, against loops (`DefaultSendsPerHour`); two of them in one chat at
+- At most 10 sends, edits, deletions and forwards an hour per person, against loops (`DefaultSendsPerHour`); two of them in one chat at
   least a second apart (`DefaultSendGap`).
 - A person's reads (each page of the chat list, a chat's history, a search, a message fetched for its media) go about
   one a second, five at once at most (`DefaultReadEvery`, `DefaultReadBurst`); one download or upload at a time.

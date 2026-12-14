@@ -86,7 +86,7 @@ func (s *Service) PrepareEdit(ctx context.Context, c Caller, in EditDraft) (stri
 			return "", &Error{Code: "not_modified", Words: fmt.Sprintf("Message #%d already says exactly this: "+
 				"there is nothing to edit.", m.ID)}
 		}
-		d := &draft{id: "e_" + strings.ToLower(rand.Text()[:10]), chat: ch, text: text, edit: m.ID, old: m.Text,
+		d := &draft{id: "e_" + strings.ToLower(rand.Text()[:10]), chat: ch, text: text, kind: kindEdit, msg: m.ID, old: m.Text,
 			oldEdit: m.EditDate, noPreview: m.Media == nil, made: s.now()}
 		if m.Raw != nil {
 			d.invert, _ = m.Raw.Bool("invert_media")
@@ -131,7 +131,7 @@ func (s *Service) ownMessage(ctx context.Context, l *live, ch *chat, id int) (tg
 
 // editConfirm is the EditConfirm that applies d.
 func (d *draft) editConfirm() EditConfirm {
-	return EditConfirm{Draft: d.id, Chat: d.chat.ref, To: reveal(d.chat.title), Message: d.edit, Old: reveal(d.old),
+	return EditConfirm{Draft: d.id, Chat: d.chat.ref, To: reveal(d.chat.title), Message: d.msg, Old: reveal(d.old),
 		Text: reveal(d.text)}
 }
 
@@ -241,11 +241,11 @@ func editArgs(d *draft) string {
 // the draft's. The message is read again first: an edit made elsewhere since the draft is never overwritten.
 func (s *Service) ApplyEdit(ctx context.Context, c Caller, in EditConfirm) (string, error) {
 	return s.call(ctx, c, func(ctx context.Context, p *person, l *live) (string, error) {
-		d, at, err := s.take(p, in.Draft, true, func(d *draft) error { return d.editMismatch(in) })
+		d, at, err := s.take(p, in.Draft, kindEdit, func(d *draft) error { return d.editMismatch(in) })
 		if err != nil {
 			return "", err
 		}
-		m, err := s.ownMessage(ctx, l, d.chat, d.edit)
+		m, err := s.ownMessage(ctx, l, d.chat, d.msg)
 		if err != nil {
 			p.refund(at)
 			var refused *Error
@@ -258,20 +258,20 @@ func (s *Service) ApplyEdit(ctx context.Context, c Caller, in EditConfirm) (stri
 		case m.Text == d.text:
 			p.refund(at)
 			p.dropDraft(d.id)
-			return fmt.Sprintf("Message #%d in chat %s already says this: edit draft %s was applied before.", d.edit,
+			return fmt.Sprintf("Message #%d in chat %s already says this: edit draft %s was applied before.", d.msg,
 				d.chat.ref, d.id), nil
 		case m.Text != d.old || !m.EditDate.Equal(d.oldEdit):
 			p.refund(at)
 			p.dropDraft(d.id)
 			return "", &Error{Code: "changed", Words: fmt.Sprintf("Message #%d was changed since edit draft %s was "+
 				"made (edited in another app?), so nothing was changed now: the person did not see it as it is. "+
-				"Prepare the edit again with telegram_prepare_edit.", d.edit, d.id)}
+				"Prepare the edit again with telegram_prepare_edit.", d.msg, d.id)}
 		}
 		// Telegram has no conditional edit: a change made between this read and the edit is overwritten.
 		if err := s.sendTurn(ctx, p, d.chat.peer); err != nil {
 			return "", err
 		}
-		err = l.msgr.Edit(ctx, d.chat.peer, d.edit, tglite.Edit{Text: d.text, NoPreview: d.noPreview,
+		err = l.msgr.Edit(ctx, d.chat.peer, d.msg, tglite.Edit{Text: d.text, NoPreview: d.noPreview,
 			InvertMedia: d.invert})
 		if errors.Is(err, tglite.ErrNotModified) {
 			err = nil
@@ -283,13 +283,13 @@ func (s *Service) ApplyEdit(ctx context.Context, c Caller, in EditConfirm) (stri
 			return "", editRefusal(err, d)
 		}
 		p.dropDraft(d.id)
-		return "Edited message #" + strconv.Itoa(d.edit) + " in chat " + d.chat.ref + ".", nil
+		return "Edited message #" + strconv.Itoa(d.msg) + " in chat " + d.chat.ref + ".", nil
 	})
 }
 
 // editRefusal names Telegram's refusals of an edit in the words the person hears; other errors pass on.
 func editRefusal(err error, d *draft) error {
-	n := "#" + strconv.Itoa(d.edit)
+	n := "#" + strconv.Itoa(d.msg)
 	var words, code string
 	switch {
 	case errors.Is(err, tglite.ErrEditExpired):

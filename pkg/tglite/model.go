@@ -257,6 +257,18 @@ type Message struct {
 	Reactions []Reaction
 }
 
+// TopicID is the forum topic the message is in: the id of the message that opened it; 0 outside a forum and in its
+// General topic.
+func (m Message) TopicID() int {
+	if m.ReplyTo == nil || !m.ReplyTo.ForumTopic {
+		return 0
+	}
+	if m.ReplyTo.TopID != 0 {
+		return m.ReplyTo.TopID
+	}
+	return m.ReplyTo.MsgID
+}
+
 // Reaction is one reaction on a message (TL reactionCount).
 type Reaction struct {
 	// Emoji is the reaction's emoji; "" for a custom emoji or a paid reaction (Kind says which).

@@ -105,6 +105,7 @@ type msgOut struct {
 	FromRef   string      `json:"from_ref"`
 	Forwarded string      `json:"forwarded_from"`
 	ReplyTo   int         `json:"reply_to"`
+	Topic     int         `json:"topic"`
 	Edited    bool        `json:"edited"`
 	Action    string      `json:"action"`
 	Media     *mediaOut   `json:"media"`

@@ -19,6 +19,9 @@ type Outgoing struct {
 	Text string
 	// ReplyTo is the id of a message of the same chat to reply to; 0 for none.
 	ReplyTo int
+	// Topic is the forum topic to write into (its id, the message that opened it); 0 for none. Without ReplyTo the
+	// message answers the topic itself, as Telegram's apps post into a topic.
+	Topic int
 	// NoPreview sends a text without a link preview (messages.sendMessage's no_webpage). It does not apply to Media.
 	NoPreview bool
 	// RandomID makes the send idempotent: Telegram refuses a second message with the same random id
@@ -85,8 +88,14 @@ func (m *Messenger) Send(ctx context.Context, peer Peer, out Outgoing) (Sent, er
 		out.RandomID = newRandomID()
 	}
 	args := []tl.Field{tl.F("peer", in), tl.F("message", out.Text), tl.F("random_id", out.RandomID)}
-	if out.ReplyTo > 0 {
+	switch {
+	case out.ReplyTo > 0 && out.Topic > 0:
+		args = append(args, tl.F("reply_to", tl.Obj("inputReplyToMessage", tl.F("reply_to_msg_id", out.ReplyTo),
+			tl.F("top_msg_id", out.Topic))))
+	case out.ReplyTo > 0:
 		args = append(args, tl.F("reply_to", tl.Obj("inputReplyToMessage", tl.F("reply_to_msg_id", out.ReplyTo))))
+	case out.Topic > 0:
+		args = append(args, tl.F("reply_to", tl.Obj("inputReplyToMessage", tl.F("reply_to_msg_id", out.Topic))))
 	}
 	method := "messages.sendMessage"
 	if out.Media != nil {

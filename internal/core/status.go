@@ -222,8 +222,8 @@ func (s *Service) reactionTurn(p *person) (at time.Time, err error) {
 	now := s.now()
 	p.reactions = recent(p.reactions, now)
 	if len(p.reactions) >= s.cfg.ReactionsPerHour {
-		return at, &Error{Code: "reaction_limit", Words: fmt.Sprintf("%d reactions were set through the assistant in the "+
-			"last hour, the most it allows. The next one can go in %d minutes.", s.cfg.ReactionsPerHour,
+		return at, &Error{Code: "reaction_limit", Words: fmt.Sprintf("%d reactions and pins were made through the "+
+			"assistant in the last hour, the most it allows. The next one can go in %d minutes.", s.cfg.ReactionsPerHour,
 			int((time.Hour-now.Sub(p.reactions[0])).Minutes())+1)}
 	}
 	p.reactions = append(p.reactions, now)
