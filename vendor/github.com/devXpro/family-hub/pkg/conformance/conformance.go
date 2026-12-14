@@ -1,6 +1,6 @@
 // Package conformance checks a running module against the module contract (docs/CONTRACT.md): health, the
 // identity refusals, MCP initialize and tools/list against the manifest, status, setup (with its steps and sealing
-// key, when declared), person delete (when declared) and delete, each hub-only endpoint with its own bad identities. It speaks raw
+// key, when declared), person delete (when declared), the outbox and result endpoints (with notify), the tab (with tab) and delete, each hub-only endpoint with its own bad identities. It speaks raw
 // JSON-RPC over HTTP, so it tests what goes over the wire and not what an SDK hides. hubctl and the deployer's
 // sandbox run it.
 package conformance
@@ -126,6 +126,12 @@ func Run(ctx context.Context, cfg Config) Report {
 	if cfg.Manifest.PersonDelete {
 		r.personDelete(ctx)
 	}
+	if len(cfg.Manifest.Notify) > 0 {
+		r.notify(ctx)
+	}
+	if cfg.Manifest.Tab != nil {
+		r.tab(ctx)
+	}
 	r.delete(ctx)
 	return r.report
 }
@@ -231,12 +237,17 @@ func (r *runner) claims(method, target string, body []byte, scope string) contra
 	case contract.ScopeApp:
 		client, app = contract.ClientApp, TestApp
 	}
-	return contract.IdentityClaims{
+	c := contract.IdentityClaims{
 		Issuer: r.cfg.Issuer, Audience: r.cfg.Manifest.ID, Subject: TestPerson, Account: TestAccount,
 		Name: "Conformance", Role: "owner", Client: client, Scope: scope,
 		IssuedAt: now, ExpiresAt: now + contract.IdentityTTLSeconds, ID: rand.Text(),
 		Method: method, Target: target, BodyHash: contract.BodyHash(body), App: app,
 	}
+	if scope == contract.ScopeOutbox {
+		// An outbox call is about the module as a whole: its identity names nobody.
+		c.Subject, c.Account, c.Name, c.Role = "", "", "", ""
+	}
+	return c
 }
 
 // call is one HTTP request of the suite.
@@ -637,7 +648,7 @@ func (r *runner) status(ctx context.Context) {
 	a, err := r.do(ctx, call{method: http.MethodGet, path: contract.PathStatus, scope: contract.ScopeStatus})
 	if err == nil {
 		var st contract.Status
-		err = decodeJSON(a, http.StatusOK, &st)
+		err = decodeJSON(a, &st)
 	}
 	r.result("status", err)
 }
@@ -672,7 +683,7 @@ func (r *runner) setup(ctx context.Context) {
 
 func (r *runner) checkSetupState(a answer) (contract.SetupState, error) {
 	var st contract.SetupState
-	if err := decodeJSON(a, http.StatusOK, &st); err != nil {
+	if err := decodeJSON(a, &st); err != nil {
 		return st, err
 	}
 	var missing []string
@@ -874,9 +885,9 @@ func (r *runner) personDelete(ctx context.Context) {
 	}
 }
 
-func decodeJSON(a answer, status int, into any) error {
-	if a.status != status {
-		return fmt.Errorf("answered %d, want %d: %s", a.status, status, excerpt(a.body))
+func decodeJSON(a answer, into any) error {
+	if a.status != http.StatusOK {
+		return fmt.Errorf("answered %d, want %d: %s", a.status, http.StatusOK, excerpt(a.body))
 	}
 	if ct, _, _ := mime.ParseMediaType(a.header.Get("Content-Type")); ct != "application/json" {
 		return fmt.Errorf("Content-Type %q, want application/json", a.header.Get("Content-Type"))
