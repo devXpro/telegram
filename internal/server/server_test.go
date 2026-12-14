@@ -543,7 +543,7 @@ func TestPrepareAndEditOverMCP(t *testing.T) {
 	var args map[string]any
 	require.NoError(t, json.Unmarshal([]byte(draft[strings.LastIndexByte(draft, '\n')+1:]), &args), draft)
 	require.Equal(t, map[string]any{"draft": args["draft"], "chat": ref, "to": "Bob Builder", "message": float64(id),
-		"text": "See you at 7"}, args)
+		"old": "See you at 6", "text": "See you at 7"}, args)
 	require.Empty(t, r.fake.Edits(), "preparing changes nothing")
 
 	text, refused = call(t, cs, "telegram_edit_prepared", map[string]any{"draft": args["draft"]})
@@ -611,7 +611,7 @@ func TestSendBindsTheYes(t *testing.T) {
 	require.NoError(t, err)
 	schema.Properties, schema.Required = nil, nil
 	require.NoError(t, json.Unmarshal(raw, &schema))
-	require.ElementsMatch(t, []string{"draft", "chat", "to", "message", "text"}, slices.Collect(maps.Keys(schema.Properties)))
+	require.ElementsMatch(t, []string{"draft", "chat", "to", "message", "old", "text"}, slices.Collect(maps.Keys(schema.Properties)))
 	require.ElementsMatch(t, []string{"draft", "chat", "to", "message"}, schema.Required)
 	require.Contains(t, tools["telegram_edit_prepared"].Description, "verbatim")
 	for _, name := range []string{"telegram_send_prepared", "telegram_edit_prepared", "telegram_mark_read"} {

@@ -115,12 +115,14 @@ except in Saved Messages; an older message gets a warning, and Telegram's refusa
 draft shows the old and the new text exactly and ends with the arguments of `telegram_edit_prepared`:
 
 ```
-{"draft":"e_p4x8m2c7ra","chat":"u42","to":"Bob Builder","message":8,"text":"Hello Bob, see you at 7"}
+{"draft":"e_p4x8m2c7ra","chat":"u42","to":"Bob Builder","message":8,"old":"Hello Bob","text":"Hello Bob, see you at 7"}
 ```
 
-The edit applies only when they all match the draft (`mismatch` otherwise). Before it the module reads the message
-again: one changed elsewhere since the draft is never overwritten (`changed`); one that already has the new text
-counts as done. An edit draft cannot be sent as a new message, nor a message draft applied as an edit
+`old` is the text the edit overwrites, so the client's approval dialog shows it too. The edit applies only when they
+all match the draft (`mismatch` otherwise). The new text's leading and trailing whitespace is trimmed, as Telegram
+does. Before the edit the module reads the message again: one changed elsewhere since the draft (its text or its
+edit date) is never overwritten (`changed`); one that already has the new text counts as done; neither uses up a
+send. A broadcast channel's posts have no 48-hour warning. An edit draft cannot be sent as a new message, nor a message draft applied as an edit
 (`wrong_draft`). Edits and sends share the limits below.
 
 **Never set `telegram_send_prepared`, `telegram_edit_prepared` or `telegram_mark_read` to "always allow"** (in

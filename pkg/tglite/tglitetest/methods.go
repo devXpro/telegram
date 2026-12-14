@@ -790,8 +790,14 @@ func (t *Telegram) send(a *Account, req *tl.Object, media bool) (tl.Value, error
 	}), tl.F("users", users), tl.F("chats", chats), tl.F("date", m.date), tl.F("seq", 0)), nil
 }
 
-// editTimeLimit is Telegram's default edit_time_limit: 48 hours, except in Saved Messages.
+// editTimeLimit is Telegram's default edit_time_limit: 48 hours, except in Saved Messages and broadcast channels.
 const editTimeLimit = 48 * 60 * 60
+
+// broadcast reports whether peer is a broadcast channel: its posts have no edit time limit.
+func (t *Telegram) broadcast(peer tglite.Peer) bool {
+	c := t.channels[peer.ID]
+	return peer.Kind == tglite.PeerChannel && c != nil && c.Broadcast
+}
 
 // edit answers messages.editMessage: a text or a caption of the account's own message, as Telegram allows it.
 func (t *Telegram) edit(a *Account, req *tl.Object) (tl.Value, error) {
@@ -813,7 +819,7 @@ func (t *Telegram) edit(a *Account, req *tl.Object) (tl.Value, error) {
 		return nil, tgerr.New(400, "MESSAGE_ID_INVALID")
 	case !m.out:
 		return nil, tgerr.New(403, "MESSAGE_AUTHOR_REQUIRED")
-	case d.peer != a.Peer().Key() && int(t.now().Unix())-m.date > editTimeLimit:
+	case d.peer != a.Peer().Key() && !t.broadcast(d.peer) && int(t.now().Unix())-m.date > editTimeLimit:
 		return nil, tgerr.New(400, "MESSAGE_EDIT_TIME_EXPIRED")
 	case !captioned && text == "":
 		return nil, tgerr.New(400, "MESSAGE_EMPTY")

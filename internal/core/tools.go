@@ -221,8 +221,9 @@ type draft struct {
 	// edit is the id of the message an edit draft changes, 0 for a draft of a new message (edit.go).
 	edit int
 	// old is the edited message's text when the edit draft was made, invert its invert_media flag.
-	old    string
-	invert bool
+	old     string
+	oldEdit time.Time // the edited message's edit date when the draft was made, zero if it was never edited
+	invert  bool
 }
 
 func randomID() int64 {
@@ -398,47 +399,56 @@ func (s *Service) draftText(d *draft) string {
 
 // takeDraft finds the person's draft of a new message in.Draft and checks that the send's arguments are its own.
 func (s *Service) takeDraft(p *person, in Confirm) (*draft, error) {
-	return s.take(p, in.Draft, false, func(d *draft) error { return d.mismatch(in) })
+	d, _, err := s.take(p, in.Draft, false, func(d *draft) error { return d.mismatch(in) })
+	return d, err
 }
 
 // take finds the person's draft id, of a new message or of an edit (edit), and checks it with mismatch; a draft lives
-// DraftTTL. Sends and edits share the hourly limit. A refusal leaves the draft as it is and counts nothing.
-func (s *Service) take(p *person, id string, edit bool, mismatch func(*draft) error) (*draft, error) {
+// DraftTTL. Sends and edits share the hourly limit: at is the send counted, for refund. A refusal leaves the draft as
+// it is and counts nothing.
+func (s *Service) take(p *person, id string, edit bool, mismatch func(*draft) error) (d *draft, at time.Time, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	d := p.drafts[id]
+	d = p.drafts[id]
 	if d != nil && s.now().Sub(d.made) >= s.cfg.DraftTTL {
 		delete(p.drafts, id)
 		d = nil
 	}
 	switch {
 	case d == nil && edit:
-		return nil, &Error{Code: "no_draft", Words: fmt.Sprintf("There is no edit draft %s: drafts live %d minutes "+
+		return nil, at, &Error{Code: "no_draft", Words: fmt.Sprintf("There is no edit draft %s: drafts live %d minutes "+
 			"and are applied once. Prepare the edit again with telegram_prepare_edit.", id,
 			int(s.cfg.DraftTTL.Minutes()))}
 	case d == nil:
-		return nil, &Error{Code: "no_draft", Words: fmt.Sprintf("There is no draft %s: drafts live %d minutes and "+
+		return nil, at, &Error{Code: "no_draft", Words: fmt.Sprintf("There is no draft %s: drafts live %d minutes and "+
 			"are sent once. Prepare the message again with telegram_prepare_message.", id, int(s.cfg.DraftTTL.Minutes()))}
 	case d.edit != 0 && !edit:
-		return nil, &Error{Code: "wrong_draft", Words: "Draft " + id + " is an edit of a sent message, not a new " +
+		return nil, at, &Error{Code: "wrong_draft", Words: "Draft " + id + " is an edit of a sent message, not a new " +
 			"message: nothing was sent. Apply it with telegram_edit_prepared, after the person's yes."}
 	case d.edit == 0 && edit:
-		return nil, &Error{Code: "wrong_draft", Words: "Draft " + id + " is a new message, not an edit: nothing was " +
+		return nil, at, &Error{Code: "wrong_draft", Words: "Draft " + id + " is a new message, not an edit: nothing was " +
 			"changed. Send it with telegram_send_prepared, after the person's yes."}
 	}
 	if err := mismatch(d); err != nil {
-		return nil, err
+		return nil, at, err
 	}
 	now := s.now()
 	p.sends = recent(p.sends, now)
 	if len(p.sends) >= s.cfg.SendsPerHour {
 		wait := time.Hour - now.Sub(p.sends[0])
-		return nil, &Error{Code: "send_limit", Words: fmt.Sprintf("%d messages were sent or edited through the "+
+		return nil, at, &Error{Code: "send_limit", Words: fmt.Sprintf("%d messages were sent or edited through the "+
 			"assistant in the last hour, the most it allows. The next one can go in %d minutes.", s.cfg.SendsPerHour,
 			int(wait.Minutes())+1)}
 	}
 	p.sends = append(p.sends, now)
-	return d, nil
+	return d, now, nil
+}
+
+// refund gives back the send counted at at: the call did not reach Telegram.
+func (p *person) refund(at time.Time) {
+	p.mu.Lock()
+	p.sends = forget(p.sends, at)
+	p.mu.Unlock()
 }
 
 func (p *person) dropDraft(id string) {

@@ -32,8 +32,10 @@ type EditConfirm struct {
 	// Chat is the chat's ref, To its name as the draft shows it.
 	Chat string `json:"chat"`
 	To   string `json:"to"`
-	// Message is the id of the message edited.
-	Message int `json:"message"`
+	// Message is the id of the message edited, Old its text as the draft shows it: the approval dialog shows what is
+	// overwritten.
+	Message int    `json:"message"`
+	Old     string `json:"old"`
 	// Text is the new text as the draft shows it: an invisible character as ⟦U+…⟧, a literal ⟦ as ⟦U+27E6⟧.
 	Text string `json:"text"`
 }
@@ -59,6 +61,7 @@ func (s *Service) PrepareEdit(ctx context.Context, c Caller, in EditDraft) (stri
 	case hasTags(in.Text):
 		return "", tagsRefused("The text")
 	}
+	text := strings.TrimSpace(in.Text) // Telegram trims a text's ends: the draft shows what it keeps
 	return s.call(ctx, c, func(ctx context.Context, p *person, l *live) (string, error) {
 		ch, err := s.chat(ctx, p, l, in.Chat)
 		if err != nil {
@@ -74,17 +77,17 @@ func (s *Service) PrepareEdit(ctx context.Context, c Caller, in EditDraft) (stri
 			limit, what = maxCaption, "The caption of a photo or file"
 		}
 		switch {
-		case !caption && strings.TrimSpace(in.Text) == "":
+		case !caption && text == "":
 			return "", &Error{Code: "empty", Words: "The new text is empty. A text message cannot be emptied; to " +
 				"take it back, delete it in Telegram."}
-		case utf8.RuneCountInString(in.Text) > limit:
+		case utf8.RuneCountInString(text) > limit:
 			return "", &Error{Code: "too_long", Words: fmt.Sprintf("%s has at most %d characters.", what, limit)}
-		case in.Text == m.Text:
+		case text == m.Text:
 			return "", &Error{Code: "not_modified", Words: fmt.Sprintf("Message #%d already says exactly this: "+
 				"there is nothing to edit.", m.ID)}
 		}
-		d := &draft{id: "e_" + strings.ToLower(rand.Text()[:10]), chat: ch, text: in.Text, edit: m.ID, old: m.Text,
-			noPreview: m.Media == nil, made: s.now()}
+		d := &draft{id: "e_" + strings.ToLower(rand.Text()[:10]), chat: ch, text: text, edit: m.ID, old: m.Text,
+			oldEdit: m.EditDate, noPreview: m.Media == nil, made: s.now()}
 		if m.Raw != nil {
 			d.invert, _ = m.Raw.Bool("invert_media")
 		}
@@ -128,7 +131,8 @@ func (s *Service) ownMessage(ctx context.Context, l *live, ch *chat, id int) (tg
 
 // editConfirm is the EditConfirm that applies d.
 func (d *draft) editConfirm() EditConfirm {
-	return EditConfirm{Draft: d.id, Chat: d.chat.ref, To: reveal(d.chat.title), Message: d.edit, Text: reveal(d.text)}
+	return EditConfirm{Draft: d.id, Chat: d.chat.ref, To: reveal(d.chat.title), Message: d.edit, Old: reveal(d.old),
+		Text: reveal(d.text)}
 }
 
 // editMismatch refuses an edit whose arguments are not d's. Nil when they all match.
@@ -144,6 +148,9 @@ func (d *draft) editMismatch(in EditConfirm) error {
 	if in.Message != want.Message {
 		bad = append(bad, "message")
 	}
+	if in.Old != want.Old {
+		bad = append(bad, "old")
+	}
 	if in.Text != want.Text {
 		bad = append(bad, "text")
 	}
@@ -155,7 +162,7 @@ func (d *draft) editMismatch(in EditConfirm) error {
 		verb = "are"
 	}
 	words := fmt.Sprintf("Refused (mismatch): the %s of this call %s not edit draft %s's, so nothing was changed; "+
-		"the draft stays. Copy chat, to, message and text verbatim from the edit arguments at the end of the draft's "+
+		"the draft stays. Copy chat, to, message, old and text verbatim from the edit arguments at the end of the draft's "+
 		"answer, and apply only what the person said yes to.", strings.Join(bad, ", "), verb, d.id)
 	if in.Text != want.Text && in.Text == d.text {
 		words += " The text was given with its raw characters: give it as the draft shows it, with its ⟦U+…⟧ escapes."
@@ -178,13 +185,19 @@ func (s *Service) editText(d *draft, m tglite.Message, saved bool) string {
 		fmt.Fprintf(&b, "Message #%d (a %s), sent %s: its caption is edited, the %s stays\n", m.ID,
 			strings.ReplaceAll(string(m.Media.Kind), "_", " "), s.clock(m.Date), m.Media.Kind)
 	}
-	if !saved && s.now().Sub(m.Date) > editWindow {
+	if !saved && ch.kind != KindChannel && s.now().Sub(m.Date) > editWindow {
 		b.WriteString("Warning: the message is older than 48 hours. Telegram usually allows edits for 48 hours " +
 			"only, so it may refuse this one.\n")
 	}
 	if n := formatted(m.Entities); n > 0 {
 		fmt.Fprintf(&b, "Warning: the old %s has formatting (%d span(s): bold, links, quotes…). The new %s goes out "+
 			"as plain text, so that formatting is lost.\n", what, n, what)
+	}
+	switch {
+	case d.noPreview:
+		b.WriteString("Link preview: none, as the message has none now: a link in the new text gets none either\n")
+	case m.Media != nil && m.Media.Kind == tglite.MediaWebPage:
+		b.WriteString("Link preview: Telegram makes it again from the first link of the new text\n")
 	}
 	if m.Text == "" {
 		b.WriteString("Old " + what + ": none\n")
@@ -228,30 +241,33 @@ func editArgs(d *draft) string {
 // the draft's. The message is read again first: an edit made elsewhere since the draft is never overwritten.
 func (s *Service) ApplyEdit(ctx context.Context, c Caller, in EditConfirm) (string, error) {
 	return s.call(ctx, c, func(ctx context.Context, p *person, l *live) (string, error) {
-		d, err := s.take(p, in.Draft, true, func(d *draft) error { return d.editMismatch(in) })
+		d, at, err := s.take(p, in.Draft, true, func(d *draft) error { return d.editMismatch(in) })
 		if err != nil {
 			return "", err
 		}
 		m, err := s.ownMessage(ctx, l, d.chat, d.edit)
-		var refused *Error
-		if errors.As(err, &refused) {
-			p.dropDraft(d.id) // the message is gone, or no longer the person's to edit
-		}
 		if err != nil {
+			p.refund(at)
+			var refused *Error
+			if errors.As(err, &refused) {
+				p.dropDraft(d.id) // the message is gone, or no longer the person's to edit
+			}
 			return "", err
 		}
-		switch m.Text {
-		case d.text:
+		switch {
+		case m.Text == d.text:
+			p.refund(at)
 			p.dropDraft(d.id)
 			return fmt.Sprintf("Message #%d in %s already says this: edit draft %s was applied before.", d.edit,
 				d.chat.title, d.id), nil
-		case d.old:
-		default:
+		case m.Text != d.old || !m.EditDate.Equal(d.oldEdit):
+			p.refund(at)
 			p.dropDraft(d.id)
 			return "", &Error{Code: "changed", Words: fmt.Sprintf("Message #%d was changed since edit draft %s was "+
-				"made (edited in another app?), so nothing was changed now: the person did not see its current "+
-				"text. Prepare the edit again with telegram_prepare_edit.", d.edit, d.id)}
+				"made (edited in another app?), so nothing was changed now: the person did not see it as it is. "+
+				"Prepare the edit again with telegram_prepare_edit.", d.edit, d.id)}
 		}
+		// Telegram has no conditional edit: a change made between this read and the edit is overwritten.
 		if err := s.sendTurn(ctx, p, d.chat.peer); err != nil {
 			return "", err
 		}

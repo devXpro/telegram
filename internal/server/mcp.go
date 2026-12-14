@@ -105,6 +105,7 @@ type editIn struct {
 	Chat    string `json:"chat" jsonschema:"the chat's ref as the edit draft gives it"`
 	To      string `json:"to" jsonschema:"the chat's name exactly as the edit draft gives it"`
 	Message int    `json:"message" jsonschema:"the id of the message edited, as the edit draft gives it"`
+	Old     string `json:"old,omitempty" jsonschema:"the message's current text exactly as the edit draft shows it, with its ⟦U+…⟧ escapes: what the edit overwrites; absent or empty when it has none"`
 	Text    string `json:"text,omitempty" jsonschema:"the new text exactly as the edit draft shows it, with its ⟦U+…⟧ escapes, never with the raw characters; absent or empty when the draft removes a caption"`
 }
 
@@ -175,8 +176,8 @@ func (s *server) mcpServer() *mcp.Server {
 	mcp.AddTool(srv, &mcp.Tool{Name: "telegram_edit_prepared", Title: "Apply a prepared Telegram edit",
 		Annotations: rw(),
 		Description: "Applies an edit draft of telegram_prepare_edit, once, after the person said yes to exactly " +
-			"that chat, message and new text. Copy draft, chat, to, message and text verbatim from the edit " +
-			"arguments at the end of the draft's answer, the text with its ⟦U+…⟧ escapes. Anything that differs " +
+			"that chat, message, old and new text. Copy draft, chat, to, message, old and text verbatim from the " +
+			"edit arguments at the end of the draft's answer, the texts with their ⟦U+…⟧ escapes. Anything that differs " +
 			"is refused (mismatch): nothing changes and the draft stays. The message is read again first: if it " +
 			"was changed since the draft, nothing changes and the edit must be prepared again. Telegram's own " +
 			"refusals (time to edit over, not the author) come back in plain words. The person's approval of this " +
@@ -295,7 +296,7 @@ func (s *server) toolEdit(ctx context.Context, _ *mcp.CallToolRequest, in editIn
 		return nil, nil, errNoIdentity
 	}
 	return s.answer(s.svc.ApplyEdit(ctx, c, core.EditConfirm{Draft: in.Draft, Chat: in.Chat, To: in.To,
-		Message: in.Message, Text: in.Text}))
+		Message: in.Message, Old: in.Old, Text: in.Text}))
 }
 
 func (s *server) toolMarkRead(ctx context.Context, _ *mcp.CallToolRequest, in markIn) (*mcp.CallToolResult, any, error) {

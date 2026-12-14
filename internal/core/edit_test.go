@@ -70,7 +70,8 @@ func TestEditOwnMessage(t *testing.T) {
 	require.NotContains(t, draft, "Warning")
 	in := editConfirm(t, draft)
 	require.Equal(t, core.EditConfirm{Draft: in.Draft, Chat: w.bobRef, To: "Bob Builder", Message: id,
-		Text: "See you at 7"}, in)
+		Old: "See you at 6", Text: "See you at 7"}, in)
+	require.Contains(t, draft, "Link preview: none, as the message has none now")
 	require.Empty(t, w.fake.Edits(), "a draft changes nothing")
 
 	require.Equal(t, "Edited message #"+n+" in Bob Builder ("+w.bobRef+").", w.applyEdit(draft))
@@ -173,8 +174,10 @@ func TestEditArgumentsMustMatch(t *testing.T) {
 		"chat":    {"chat of this call is", func(c *core.EditConfirm) { c.Chat = w.famRef }},
 		"to":      {"to of this call is", func(c *core.EditConfirm) { c.To = "Family chat" }},
 		"message": {"message of this call is", func(c *core.EditConfirm) { c.Message = other }},
+		"old":     {"old of this call is", func(c *core.EditConfirm) { c.Old = "other" }},
+		"no old":  {"old of this call is", func(c *core.EditConfirm) { c.Old = "" }},
 		"text":    {"text of this call is", func(c *core.EditConfirm) { c.Text = "new!" }},
-		"all":     {"chat, to, message, text of this call are", func(c *core.EditConfirm) { *c = core.EditConfirm{Draft: c.Draft} }},
+		"all":     {"chat, to, message, old, text of this call are", func(c *core.EditConfirm) { *c = core.EditConfirm{Draft: c.Draft} }},
 	} {
 		for range core.DefaultSendsPerHour + 1 { // a mismatch counts nothing
 			got := in
@@ -281,4 +284,73 @@ func TestEditKeepsNoSecrets(t *testing.T) {
 	id := w.own("synthetic-old-marker-71a2")
 	w.applyEdit(w.prepareEdit(w.bobRef, id, "synthetic-new-marker-93bd"))
 	w.noSecrets("synthetic-old-marker-71a2", "synthetic-new-marker-93bd")
+}
+
+// TestEditTrimsAndRetries: the new text's ends are trimmed as Telegram trims them, so the draft shows what stays and
+// a repeat after a lost answer counts as done, not as a change made elsewhere.
+func TestEditTrimsAndRetries(t *testing.T) {
+	w := newWorld(t)
+	id := w.own("old")
+	draft := w.prepareEdit(w.bobRef, id, "  new\n")
+	require.Equal(t, "new", editConfirm(t, draft).Text)
+	w.applyEdit(draft)
+	text, _ := w.fake.Text(w.a, w.bob.Peer(), id)
+	require.Equal(t, "new", text)
+	code, _ := w.editRefused(w.bobRef, id, "new ")
+	require.Equal(t, "not_modified", code)
+}
+
+// TestEditChangedFormatting: a message whose formatting (its edit date) changed elsewhere, with the same text, is not
+// overwritten either.
+func TestEditChangedFormatting(t *testing.T) {
+	w := newWorld(t)
+	id := w.own("old")
+	draft := w.prepareEdit(w.bobRef, id, "new")
+	w.clk.Advance(time.Minute)
+	w.fake.EditText(w.a, w.bob.Peer(), id, "old") // bold added on the phone: same text, a new edit date
+	_, err := w.svc.ApplyEdit(w.ctx(), w.c, editConfirm(t, draft))
+	require.Equal(t, "changed", refusal(t, err))
+	require.Zero(t, w.fake.Called("messages.editMessage"))
+}
+
+// TestEditRefusalsRefund: an edit refused before it reaches Telegram (changed elsewhere, gone, already done) uses up
+// no send of the hourly limit.
+func TestEditRefusalsRefund(t *testing.T) {
+	w := newWorld(t, func(c *core.Config) { c.SendsPerHour = 1 })
+	id := w.own("old")
+	for range 3 {
+		draft := w.prepareEdit(w.bobRef, id, "new")
+		w.fake.EditText(w.a, w.bob.Peer(), id, "changed elsewhere")
+		_, err := w.svc.ApplyEdit(w.ctx(), w.c, editConfirm(t, draft))
+		require.Equal(t, "changed", refusal(t, err))
+		w.fake.EditText(w.a, w.bob.Peer(), id, "old")
+		w.clk.Advance(time.Second)
+	}
+	w.applyEdit(w.prepareEdit(w.bobRef, id, "new"))
+	require.Len(t, w.fake.Edits(), 1, "the one real edit still had its send")
+}
+
+// TestEditInChannels: a supergroup's message and a broadcast channel's post (channels.getMessages) are edited alike;
+// a channel's old post gets no 48-hour warning.
+func TestEditInChannels(t *testing.T) {
+	w := newWorld(t)
+	group := w.fake.AddChannel("Parents", false, true)
+	own := w.fake.AddChannel("Our news", true, true)
+	g := w.fake.Say(w.a, group.Peer(), nil, "meeting at 5")
+	post := w.fake.Say(w.a, own.Peer(), nil, "new post")
+	_, err := w.svc.Chats(w.ctx(), w.c, core.ChatsQuery{})
+	require.NoError(t, err)
+	w.clk.Advance(72 * time.Hour)
+
+	draft := w.prepareEdit(group.Ref(), g, "meeting at 6")
+	require.Contains(t, draft, "older than 48 hours")
+	_, err = w.svc.ApplyEdit(w.ctx(), w.c, editConfirm(t, draft))
+	require.Equal(t, "edit_expired", refusal(t, err))
+
+	draft = w.prepareEdit(own.Ref(), post, "new post, fixed")
+	require.NotContains(t, draft, "Warning")
+	w.applyEdit(draft)
+	text, _ := w.fake.Text(w.a, own.Peer(), post)
+	require.Equal(t, "new post, fixed", text)
+	require.Equal(t, 4, w.fake.Called("channels.getMessages"), "read by channel: at each draft and again at each edit")
 }
