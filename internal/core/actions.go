@@ -12,9 +12,17 @@ import (
 // maxTopics bounds telegram_topics: the most recently active topics of a forum.
 const maxTopics = 100
 
+// generalTopic is the id of a forum's General topic: its messages have no topic, and a message goes there without
+// one.
+const generalTopic = 1
+
 // openTopic finds forum topic id of ch and returns its title: refused when ch is no forum, has no such topic, or the
 // topic is closed.
 func (s *Service) openTopic(ctx context.Context, l *live, ch *chat, id int) (string, error) {
+	if id == generalTopic {
+		return "", &Error{Code: "general_topic", Words: "Topic #1 is the General topic of the forum: write there " +
+			"without a topic."}
+	}
 	topics, err := s.topics(ctx, l, ch)
 	if err != nil {
 		return "", err
@@ -51,11 +59,12 @@ func notForum(ch *chat) error {
 
 // topicOut is a forum topic in the answer of telegram_topics. Its title is written by others.
 type topicOut struct {
-	ID     int    `json:"id"`
-	Title  string `json:"title"`
-	Unread int    `json:"unread,omitempty"`
-	Closed bool   `json:"closed,omitempty"`
-	Pinned bool   `json:"pinned,omitempty"`
+	ID      int    `json:"id"`
+	Title   string `json:"title"`
+	General bool   `json:"general,omitempty"` // written into without a topic
+	Unread  int    `json:"unread,omitempty"`
+	Closed  bool   `json:"closed,omitempty"`
+	Pinned  bool   `json:"pinned,omitempty"`
 }
 
 // Topics lists the topics of a forum group: their ids are what telegram_prepare_message and
@@ -76,11 +85,11 @@ func (s *Service) Topics(ctx context.Context, c Caller, ref string) (string, err
 			Note  string  `json:"note"`
 		}{Chat: chatRef{Ref: ch.ref, Kind: ch.kind, Title: ch.title}, Order: "latest activity first",
 			Note: "a topic's id is what telegram_prepare_message and telegram_prepare_forward take as topic; " +
-				"a message's topic in telegram_read is the same id"}
+				"a message's topic in telegram_read is the same id; the General topic is written into without one"}
 		items := make([]topicOut, 0, len(topics))
 		for _, t := range topics {
-			items = append(items, topicOut{ID: t.ID, Title: oneLine(t.Title), Unread: t.Unread, Closed: t.Closed,
-				Pinned: t.Pinned})
+			items = append(items, topicOut{ID: t.ID, Title: oneLine(t.Title), General: t.ID == generalTopic,
+				Unread: t.Unread, Closed: t.Closed, Pinned: t.Pinned})
 		}
 		return listing(head, "topics", items), nil
 	})

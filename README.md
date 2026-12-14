@@ -145,9 +145,11 @@ comes back as `cannot_delete`. A deletion cannot be undone.
 takes `from` (a chat), `messages` (1 to 10 of its ids), `to` (an existing chat the person can post in), `topic` (a
 forum topic of it) and `drop_author` (copies without "Forwarded from"). Protected content is refused. The draft
 shows where from, where to, and each message with its sender, its lines after `| `; it ends with the arguments of
-`telegram_forward_prepared`: `from`, `from_name`, `chat`, `to`, `topic`, `messages` and `what` (each message's
-sender and first 60 characters), which must all match, so the client's approval dialog shows what goes where. Each
-message goes with a random id: a repeat after a lost answer is not doubled.
+`telegram_forward_prepared`: `from`, `from_name`, `chat`, `to`, `topic`, `topic_name`, `messages` and `what` (each
+message's sender and first 60 characters), which must all match, so the client's approval dialog shows what goes
+where. A private chat that restricts saving content (on either side) forwards nothing. The messages are read again
+before the forward: one deleted or edited since the draft stops it (`changed`). Each message goes with a random id:
+a repeat after a lost answer is not doubled.
 
 **Pinning.** `telegram_pin` pins a message for everyone in the chat, or unpins it (`unpin`), at once, no draft: the
 approval dialog of the call is the yes. It is silent unless `notify`. A group or channel needs the right to pin
@@ -155,8 +157,10 @@ approval dialog of the call is the yes. It is silent unless `notify`. A group or
 
 **Forum topics.** `telegram_topics` lists a forum group's topics (`id`, `title`, unread count, closed, pinned).
 `telegram_read` gives each message its `topic`. `telegram_prepare_message` takes `topic` to write into one, alone or
-with `reply_to` to answer a message inside it; the draft names the topic, and the send's arguments carry `topic`
-too. A closed or unknown topic is refused (`topic_closed`, `no_topic`).
+with `reply_to` to answer a message inside it (which must be in that topic: `reply_elsewhere`); the draft names the
+topic, and the send's arguments carry `topic` and `topic_name` too. The General topic (#1, `general` in the list)
+is written into without a topic (`general_topic`). A closed or unknown topic is refused (`topic_closed`,
+`no_topic`).
 
 **Read status.** `telegram_read` gives each of the person's own messages `read`: true once the other side read it
 (in a group: once at least one member did), from the chat's fresh read mark; the answer's `read_marks` says so.

@@ -126,6 +126,10 @@ func (s *Service) deleteText(d *draft, m tglite.Message, saved bool) string {
 		b.WriteString("Deleted from your Saved Messages, for good.\n")
 	case d.everyone:
 		b.WriteString("Deleted for everyone: nobody in the chat sees it any more. It cannot be undone.\n")
+		if ch.peer.Kind == tglite.PeerChat && s.now().Sub(m.Date) > editWindow {
+			b.WriteString("Warning: the message is older than 48 hours. In a basic group Telegram may then delete it " +
+				"only for you, or refuse.\n")
+		}
 	default:
 		b.WriteString("Deleted only for you: the others in the chat still see it. It cannot be undone.\n")
 	}

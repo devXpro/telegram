@@ -299,6 +299,17 @@ func (s *Service) Prepare(ctx context.Context, c Caller, in Draft) (string, erro
 			if d.topicName, err = s.openTopic(ctx, l, ch, in.Topic); err != nil {
 				return "", err
 			}
+			if in.ReplyTo > 0 {
+				m, _, err := s.inChat(ctx, l, ch, in.ReplyTo)
+				if err != nil {
+					return "", err
+				}
+				if m.TopicID() != in.Topic {
+					return "", &Error{Code: "reply_elsewhere", Words: fmt.Sprintf("Message #%d is not in topic "+
+						"#%d: reply to a message of the topic, or give the topic of the message replied to.",
+						in.ReplyTo, in.Topic)}
+				}
+			}
 		}
 		p.keepDraft(d)
 		return s.draftText(d), nil
@@ -344,8 +355,9 @@ type Confirm struct {
 	// Chat is the recipient's ref, To their name as the draft shows it.
 	Chat string `json:"chat"`
 	To   string `json:"to"`
-	// Topic is the forum topic as the draft gives it, 0 for none.
-	Topic int `json:"topic,omitempty"`
+	// Topic is the forum topic as the draft gives it, 0 for none, TopicName its title as the draft shows it.
+	Topic     int    `json:"topic,omitempty"`
+	TopicName string `json:"topic_name,omitempty"`
 	// Text is the text or caption as the draft shows it: an invisible character as ⟦U+…⟧, a literal ⟦ as ⟦U+27E6⟧.
 	Text string `json:"text"`
 	// Attachment is the attachment's identity (attachment.identity), "" for none.
@@ -354,8 +366,8 @@ type Confirm struct {
 
 // confirm is the Confirm that sends d.
 func (d *draft) confirm() Confirm {
-	return Confirm{Draft: d.id, Chat: d.chat.ref, To: reveal(d.chat.title), Topic: d.topic, Text: reveal(d.text),
-		Attachment: d.att.identity()}
+	return Confirm{Draft: d.id, Chat: d.chat.ref, To: reveal(d.chat.title), Topic: d.topic,
+		TopicName: reveal(d.topicName), Text: reveal(d.text), Attachment: d.att.identity()}
 }
 
 // sendArgs is d's Confirm as one line of JSON, the arguments of telegram_send_prepared.
@@ -376,7 +388,8 @@ func (d *draft) mismatch(in Confirm) error {
 		name      string
 		got, want string
 	}{{"chat", in.Chat, want.Chat}, {"to", in.To, want.To},
-		{"topic", strconv.Itoa(in.Topic), strconv.Itoa(want.Topic)}, {"text", in.Text, want.Text},
+		{"topic", strconv.Itoa(in.Topic), strconv.Itoa(want.Topic)}, {"topic_name", in.TopicName, want.TopicName},
+		{"text", in.Text, want.Text},
 		{"attachment", in.Attachment, want.Attachment}} {
 		if f.got != f.want {
 			bad = append(bad, f.name)

@@ -9,6 +9,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
+
+	"go.uber.org/zap"
 
 	"github.com/devXpro/telegram/pkg/tglite"
 )
@@ -33,14 +36,16 @@ type ForwardDraft struct {
 // ForwardConfirm is what telegram_forward_prepared takes: a forward draft id and, copied verbatim from the draft's
 // answer, what the person says yes to: from where, which messages (with what each says), to where, how.
 type ForwardConfirm struct {
-	Draft    string   `json:"draft"`
-	From     string   `json:"from"`
-	FromName string   `json:"from_name"`
-	Chat     string   `json:"chat"`
-	To       string   `json:"to"`
-	Topic    int      `json:"topic,omitempty"`
-	Messages []int    `json:"messages"`
-	What     []string `json:"what"`
+	Draft    string `json:"draft"`
+	From     string `json:"from"`
+	FromName string `json:"from_name"`
+	Chat     string `json:"chat"`
+	To       string `json:"to"`
+	Topic    int    `json:"topic,omitempty"`
+	// TopicName is the topic's title as the draft shows it.
+	TopicName string   `json:"topic_name,omitempty"`
+	Messages  []int    `json:"messages"`
+	What      []string `json:"what"`
 	// DropAuthor is set when the copies go without "Forwarded from".
 	DropAuthor bool `json:"drop_author,omitempty"`
 }
@@ -77,7 +82,15 @@ func (s *Service) PrepareForward(ctx context.Context, c Caller, in ForwardDraft)
 		if err != nil {
 			return "", err
 		}
-		s.markProtected(ctx, l, from.peer, page.Messages)
+		if on, err := l.msgr.ChatProtected(ctx, from.peer); err != nil || on {
+			if err != nil && !errors.Is(err, tglite.ErrSessionRevoked) {
+				s.log.Warn("a private chat's content protection is unknown: nothing of it is forwarded", zap.Error(err))
+			} else if err != nil {
+				return "", err
+			}
+			return "", &Error{Code: "protected", Words: "Messages of chat " + from.ref + " cannot be forwarded: " +
+				"the chat restricts saving content."}
+		}
 		byID := map[int]tglite.Message{}
 		for _, m := range page.Messages {
 			if m.Kind == tglite.MessageRegular && m.Peer.Key() == from.peer.Key() {
@@ -98,7 +111,7 @@ func (s *Service) PrepareForward(ctx context.Context, c Caller, in ForwardDraft)
 					"or the message restricts saving content.", id)}
 			}
 			out, _ := s.message(m, page.Entities, l.self)
-			d.fwd = append(d.fwd, fwdItem{id: id, rid: randomID(), who: whoOf(out), what: whatOf(m)})
+			d.fwd = append(d.fwd, fwdItem{id: id, rid: randomID(), who: whoOf(out), what: whatOf(m), edit: m.EditDate})
 		}
 		if in.Topic > 0 {
 			if d.topicName, err = s.openTopic(ctx, l, to, in.Topic); err != nil {
@@ -116,6 +129,7 @@ type fwdItem struct {
 	rid  int64
 	who  string
 	what string
+	edit time.Time // the message's edit date when the draft was made
 }
 
 func whoOf(m message) string {
@@ -143,7 +157,7 @@ func whatOf(m tglite.Message) string {
 // forwardConfirm is the ForwardConfirm that applies d.
 func (d *draft) forwardConfirm() ForwardConfirm {
 	fc := ForwardConfirm{Draft: d.id, From: d.from.ref, FromName: reveal(d.from.title), Chat: d.chat.ref,
-		To: reveal(d.chat.title), Topic: d.topic, DropAuthor: d.dropAuthor}
+		To: reveal(d.chat.title), Topic: d.topic, TopicName: reveal(d.topicName), DropAuthor: d.dropAuthor}
 	for _, it := range d.fwd {
 		fc.Messages = append(fc.Messages, it.id)
 		fc.What = append(fc.What, reveal(clip(oneLine("#"+strconv.Itoa(it.id)+" "+it.who+": "+it.what),
@@ -160,7 +174,8 @@ func (d *draft) forwardMismatch(in ForwardConfirm) error {
 		name string
 		ok   bool
 	}{{"from", in.From == want.From}, {"from_name", in.FromName == want.FromName}, {"chat", in.Chat == want.Chat},
-		{"to", in.To == want.To}, {"topic", in.Topic == want.Topic}, {"messages", slices.Equal(in.Messages,
+		{"to", in.To == want.To}, {"topic", in.Topic == want.Topic}, {"topic_name", in.TopicName == want.TopicName},
+		{"messages", slices.Equal(in.Messages,
 			want.Messages)}, {"what", slices.Equal(in.What, want.What)}, {"drop_author", in.DropAuthor == want.DropAuthor}} {
 		if !f.ok {
 			bad = append(bad, f.name)
@@ -190,6 +205,7 @@ func (s *Service) forwardText(d *draft) string {
 	b.WriteString(hiddenWarning("the recipient's name", d.chat.title))
 	if d.topic > 0 {
 		fmt.Fprintf(&b, "Into the forum topic #%d: %s\n", d.topic, reveal(d.topicName))
+		b.WriteString(hiddenWarning("the topic's name", d.topicName))
 	}
 	if d.dropAuthor {
 		b.WriteString("As copies: without \"Forwarded from\"\n")
@@ -217,8 +233,16 @@ func (s *Service) forwardText(d *draft) string {
 // arguments are the draft's.
 func (s *Service) ApplyForward(ctx context.Context, c Caller, in ForwardConfirm) (string, error) {
 	return s.call(ctx, c, func(ctx context.Context, p *person, l *live) (string, error) {
-		d, _, err := s.take(p, in.Draft, kindForward, func(d *draft) error { return d.forwardMismatch(in) })
+		d, at, err := s.take(p, in.Draft, kindForward, func(d *draft) error { return d.forwardMismatch(in) })
 		if err != nil {
+			return "", err
+		}
+		if err := s.unchanged(ctx, l, d); err != nil {
+			p.refund(at)
+			var refused *Error
+			if errors.As(err, &refused) {
+				p.dropDraft(d.id)
+			}
 			return "", err
 		}
 		if err := s.sendTurn(ctx, p, d.chat.peer); err != nil {
@@ -239,6 +263,34 @@ func (s *Service) ApplyForward(ctx context.Context, c Caller, in ForwardConfirm)
 		p.dropDraft(d.id)
 		return fmt.Sprintf("Forwarded %d message(s) from chat %s to chat %s.", len(d.fwd), d.from.ref, d.chat.ref), nil
 	})
+}
+
+// unchanged reads the messages of forward draft d again and refuses when one is gone or was edited since the draft:
+// what goes out must be what the person saw.
+func (s *Service) unchanged(ctx context.Context, l *live, d *draft) error {
+	ids := make([]int, 0, len(d.fwd))
+	for _, it := range d.fwd {
+		ids = append(ids, it.id)
+	}
+	page, err := l.msgr.Messages(ctx, d.from.peer, ids)
+	if err != nil {
+		return err
+	}
+	now := map[int]tglite.Message{}
+	for _, m := range page.Messages {
+		if m.Kind == tglite.MessageRegular && m.Peer.Key() == d.from.peer.Key() {
+			now[m.ID] = m
+		}
+	}
+	for _, it := range d.fwd {
+		m, ok := now[it.id]
+		if !ok || whatOf(m) != it.what || !m.EditDate.Equal(it.edit) {
+			return &Error{Code: "changed", Words: fmt.Sprintf("Message #%d was deleted or edited since forward "+
+				"draft %s was made, so nothing was forwarded: the person did not see it as it is. Prepare the "+
+				"forward again with telegram_prepare_forward.", it.id, d.id)}
+		}
+	}
+	return nil
 }
 
 // forwardRefusal names Telegram's refusals of a forward in the words the person hears; other errors pass on.

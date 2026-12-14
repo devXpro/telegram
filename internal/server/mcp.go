@@ -97,6 +97,7 @@ type sendIn struct {
 	Chat       string `json:"chat" jsonschema:"the recipient's chat ref as the draft gives it, e.g. u123, g456 or c789"`
 	To         string `json:"to" jsonschema:"the recipient's name exactly as the draft gives it"`
 	Topic      int    `json:"topic,omitempty" jsonschema:"the forum topic as the draft gives it; absent when it has none"`
+	TopicName  string `json:"topic_name,omitempty" jsonschema:"the topic's name exactly as the draft gives it; absent when it has none"`
 	Text       string `json:"text,omitempty" jsonschema:"the text (or caption) exactly as the draft shows it, with its ⟦U+…⟧ escapes, never with the raw characters; absent or empty when the draft has no text"`
 	Attachment string `json:"attachment,omitempty" jsonschema:"the attachment's identity exactly as the draft gives it: sha256:… for an inline file, photo <id> or document <id> for a media_ref, the link for a photo_url or file_url; absent when the draft has none"`
 }
@@ -159,6 +160,7 @@ type forwardIn struct {
 	Chat       string   `json:"chat" jsonschema:"the recipient chat's ref as the draft gives it"`
 	To         string   `json:"to" jsonschema:"the recipient chat's name as the draft gives it"`
 	Topic      int      `json:"topic,omitempty" jsonschema:"as the draft gives it; absent when it has none"`
+	TopicName  string   `json:"topic_name,omitempty" jsonschema:"as the draft gives it; absent when it has none"`
 	Messages   []int    `json:"messages" jsonschema:"as the draft gives them"`
 	What       []string `json:"what" jsonschema:"as the draft gives them, verbatim"`
 	DropAuthor bool     `json:"drop_author,omitempty" jsonschema:"as the draft gives it"`
@@ -399,7 +401,8 @@ func (s *server) toolSend(ctx context.Context, _ *mcp.CallToolRequest, in sendIn
 	if !ok {
 		return nil, nil, errNoIdentity
 	}
-	return s.answer(s.svc.Send(ctx, c, core.Confirm{Draft: in.Draft, Chat: in.Chat, To: in.To, Topic: in.Topic, Text: in.Text,
+	return s.answer(s.svc.Send(ctx, c, core.Confirm{Draft: in.Draft, Chat: in.Chat, To: in.To, Topic: in.Topic,
+		TopicName: in.TopicName, Text: in.Text,
 		Attachment: in.Attachment}))
 }
 
@@ -477,7 +480,8 @@ func (s *server) toolForward(ctx context.Context, _ *mcp.CallToolRequest, in for
 		return nil, nil, errNoIdentity
 	}
 	return s.answer(s.svc.ApplyForward(ctx, c, core.ForwardConfirm{Draft: in.Draft, From: in.From,
-		FromName: in.FromName, Chat: in.Chat, To: in.To, Topic: in.Topic, Messages: in.Messages, What: in.What,
+		FromName: in.FromName, Chat: in.Chat, To: in.To, Topic: in.Topic, TopicName: in.TopicName,
+		Messages: in.Messages, What: in.What,
 		DropAuthor: in.DropAuthor}))
 }
 

@@ -307,3 +307,60 @@ func TestActionsKeepNoSecrets(t *testing.T) {
 	require.NoError(t, err)
 	w.noSecrets("synthetic-delete-marker-2b7e", "synthetic-forward-marker-6d0a")
 }
+
+// TestActionsReviewFixes: a private chat that restricts saving content forwards nothing; a message edited after its
+// forward draft is not forwarded; the General topic is written into without one; a reply must be in its topic; the
+// topic's name is bound in the arguments; drafts of one kind are refused by the others' tools; an old message of a
+// basic group warns before a deletion for everyone.
+func TestActionsReviewFixes(t *testing.T) {
+	w := newWorld(t)
+	w.fake.SetPrivateNoForwards(w.a, w.bob, false, true)
+	_, err := w.svc.PrepareForward(w.ctx(), w.c, core.ForwardDraft{From: w.bobRef, Messages: []int{w.first}, To: w.famRef})
+	require.Equal(t, "protected", refusal(t, err))
+	w.fake.SetPrivateNoForwards(w.a, w.bob, false, false)
+	w.clk.Advance(2 * time.Minute) // past the protection cache
+
+	id := w.fake.Say(w.a, w.bob.Peer(), w.bob, "the address is X")
+	draft := w.prepareForward(core.ForwardDraft{From: w.bobRef, Messages: []int{id}, To: w.famRef})
+	w.fake.EditText(w.a, w.bob.Peer(), id, "the address is Y")
+	_, err = w.svc.ApplyForward(w.ctx(), w.c, lastJSON[core.ForwardConfirm](t, draft))
+	require.Equal(t, "changed", refusal(t, err))
+	require.Empty(t, w.fake.Forwards())
+
+	forum := w.fake.AddChannel("School parents", false, false)
+	trip := w.fake.AddTopic(w.a, forum, "Trip")
+	other := w.fake.AddTopic(w.a, forum, "Other")
+	q := w.fake.Say(w.a, forum.Peer(), w.bob, "who pays?", tglitetest.InTopic(other))
+	_, err = w.svc.Chats(w.ctx(), w.c, core.ChatsQuery{})
+	require.NoError(t, err)
+	_, err = w.svc.Prepare(w.ctx(), w.c, core.Draft{Chat: forum.Ref(), Text: "x", Topic: 1})
+	require.Equal(t, "general_topic", refusal(t, err))
+	_, err = w.svc.Prepare(w.ctx(), w.c, core.Draft{Chat: forum.Ref(), Text: "x", Topic: trip, ReplyTo: q})
+	require.Equal(t, "reply_elsewhere", refusal(t, err))
+	d, err := w.svc.Prepare(w.ctx(), w.c, core.Draft{Chat: forum.Ref(), Text: "x", Topic: trip})
+	require.NoError(t, err)
+	in := confirm(t, d)
+	require.Equal(t, "Trip", in.TopicName)
+	in.TopicName = "Other"
+	_, err = w.svc.Send(w.ctx(), w.c, in)
+	require.Equal(t, "mismatch", refusal(t, err))
+
+	// Kinds.
+	mine := w.own("mine")
+	del := lastJSON[core.DeleteConfirm](t, w.prepareDelete(w.bobRef, mine, true))
+	_, err = w.svc.ApplyForward(w.ctx(), w.c, core.ForwardConfirm{Draft: del.Draft})
+	require.Equal(t, "wrong_draft", refusal(t, err))
+	require.Contains(t, err.Error(), "is a deletion draft, not a forward draft")
+	_, err = w.svc.Send(w.ctx(), w.c, core.Confirm{Draft: del.Draft})
+	require.Equal(t, "wrong_draft", refusal(t, err))
+	fwd := lastJSON[core.ForwardConfirm](t, w.prepareForward(core.ForwardDraft{From: w.bobRef, Messages: []int{w.first},
+		To: w.famRef}))
+	_, err = w.svc.ApplyDelete(w.ctx(), w.c, core.DeleteConfirm{Draft: fwd.Draft})
+	require.Equal(t, "wrong_draft", refusal(t, err))
+	require.Empty(t, w.fake.Deletions())
+	require.Empty(t, w.fake.Forwards())
+
+	old := w.fake.Say(w.a, w.family.Peer(), nil, "old in the group")
+	w.clk.Advance(49 * time.Hour)
+	require.Contains(t, w.prepareDelete(w.famRef, old, true), "In a basic group Telegram may then delete it only for you")
+}

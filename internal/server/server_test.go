@@ -679,7 +679,7 @@ func TestSendBindsTheYes(t *testing.T) {
 		Required   []string       `json:"required"`
 	}
 	require.NoError(t, json.Unmarshal(raw, &schema))
-	require.ElementsMatch(t, []string{"draft", "chat", "to", "topic", "text", "attachment"}, slices.Collect(maps.Keys(schema.Properties)))
+	require.ElementsMatch(t, []string{"draft", "chat", "to", "topic", "topic_name", "text", "attachment"}, slices.Collect(maps.Keys(schema.Properties)))
 	require.ElementsMatch(t, []string{"draft", "chat", "to"}, schema.Required)
 	require.Contains(t, tools["telegram_send_prepared"].Description, "verbatim")
 	require.Contains(t, tools["telegram_send_prepared"].Description, "⟦U+…⟧ escapes")

@@ -970,7 +970,7 @@ func (t *Telegram) forward(a *Account, req *tl.Object) (tl.Value, error) {
 		switch {
 		case m == nil || m.action != nil:
 			return nil, tgerr.New(400, "MESSAGE_ID_INVALID")
-		case m.noForwards || t.chatNoForwards(from.peer):
+		case m.noForwards || t.chatNoForwards(from.peer) || from.noforwardsMy || from.noforwardsPeer:
 			return nil, tgerr.New(400, "CHAT_FORWARDS_RESTRICTED")
 		case a.randomIDs[rids[i]] != 0:
 			return nil, tgerr.New(400, "RANDOM_ID_DUPLICATE")
