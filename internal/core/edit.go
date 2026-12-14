@@ -125,8 +125,8 @@ func (s *Service) ownMessage(ctx context.Context, l *live, ch *chat, id int) (tg
 		}
 		return m, nil
 	}
-	return tglite.Message{}, &Error{Code: "no_message", Words: fmt.Sprintf("There is no message #%d in %s: it was "+
-		"deleted, or its id is from another chat. Take the id from telegram_read of this chat.", id, ch.title)}
+	return tglite.Message{}, &Error{Code: "no_message", Words: fmt.Sprintf("There is no message #%d in chat %s: it "+
+		"was deleted, or its id is from another chat. Take the id from telegram_read of this chat.", id, ch.ref)}
 }
 
 // editConfirm is the EditConfirm that applies d.
@@ -258,8 +258,8 @@ func (s *Service) ApplyEdit(ctx context.Context, c Caller, in EditConfirm) (stri
 		case m.Text == d.text:
 			p.refund(at)
 			p.dropDraft(d.id)
-			return fmt.Sprintf("Message #%d in %s already says this: edit draft %s was applied before.", d.edit,
-				d.chat.title, d.id), nil
+			return fmt.Sprintf("Message #%d in chat %s already says this: edit draft %s was applied before.", d.edit,
+				d.chat.ref, d.id), nil
 		case m.Text != d.old || !m.EditDate.Equal(d.oldEdit):
 			p.refund(at)
 			p.dropDraft(d.id)
@@ -283,7 +283,7 @@ func (s *Service) ApplyEdit(ctx context.Context, c Caller, in EditConfirm) (stri
 			return "", editRefusal(err, d)
 		}
 		p.dropDraft(d.id)
-		return "Edited message #" + strconv.Itoa(d.edit) + " in " + d.chat.title + " (" + d.chat.ref + ").", nil
+		return "Edited message #" + strconv.Itoa(d.edit) + " in chat " + d.chat.ref + ".", nil
 	})
 }
 
@@ -301,7 +301,7 @@ func editRefusal(err error, d *draft) error {
 		code, words = "no_message", "Telegram refused: message "+n+" no longer exists or cannot be edited. Nothing "+
 			"was changed."
 	case errors.Is(err, tglite.ErrWriteForbidden):
-		code, words = "cannot_edit", "Telegram refused: you may not edit messages in "+d.chat.title+" now (the "+
+		code, words = "cannot_edit", "Telegram refused: you may not edit messages in chat "+d.chat.ref+" now (the "+
 			"chat restricts you, or you left it). Nothing was changed."
 	case errors.Is(err, tglite.ErrContentRejected):
 		code, words = "content_rejected", "Telegram refused the new text of message "+n+" (too long or empty for "+

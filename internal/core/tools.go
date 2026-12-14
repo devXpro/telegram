@@ -126,9 +126,14 @@ func (s *Service) Read(ctx context.Context, c Caller, ref string, before, limit 
 			return "", err
 		}
 		s.markProtected(ctx, l, ch.peer, page.Messages)
-		readOut, marks, err := s.readMarks(ctx, l, ch)
-		if err != nil {
-			return "", err
+		var (
+			readOut int
+			marks   string
+		)
+		if slices.ContainsFunc(page.Messages, func(m tglite.Message) bool { return m.Out }) {
+			if readOut, marks, err = s.readMarks(ctx, l, ch); err != nil {
+				return "", err
+			}
 		}
 		head := struct {
 			Chat       chatRef `json:"chat"`

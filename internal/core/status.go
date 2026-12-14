@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"go.uber.org/zap"
@@ -51,8 +52,8 @@ func (s *Service) inChat(ctx context.Context, l *live, ch *chat, id int) (tglite
 		}
 	}
 	return tglite.Message{}, tglite.Entities{}, &Error{Code: "no_message", Words: fmt.Sprintf("There is no message "+
-		"#%d in %s: it was deleted, or its id is from another chat. Take the id from telegram_read of this chat.", id,
-		ch.title)}
+		"#%d in chat %s: it was deleted, or its id is from another chat. Take the id from telegram_read of this "+
+		"chat.", id, ch.ref)}
 }
 
 // readerOut is a member of a group who read the person's message.
@@ -110,8 +111,11 @@ func (s *Service) ReadStatus(ctx context.Context, c Caller, ref string, id int) 
 					"whether anyone did."
 			case errors.Is(err, tglite.ErrReadTooOld):
 				ans.Note = "Telegram says who read a message for 7 days only: read says whether anyone did."
-			case err != nil:
+			case errors.Is(err, tglite.ErrSessionRevoked):
 				return "", err
+			case err != nil:
+				s.log.Info("who read a message is not shown", zap.Error(err))
+				ans.Note = "Telegram did not say who read it just now (try again later): read says whether anyone did."
 			default:
 				for _, r := range readers {
 					ans.Readers = append(ans.Readers, readerOut{Name: peerName(ent, r.User, l.self),
@@ -133,10 +137,13 @@ func (s *Service) ReadStatus(ctx context.Context, c Caller, ref string, id int) 
 					"Seen; showing it may need Telegram Premium)."
 			case errors.Is(err, tglite.ErrReadTooOld):
 				ans.Note = "Read; Telegram keeps the read time for 7 days only."
-			case errors.Is(err, tglite.ErrNotReadYet):
+			case errors.Is(err, tglite.ErrNotReadYet): // read since the mark was read? the fresher answer wins
 				ans.Read = false
-			case err != nil:
+			case errors.Is(err, tglite.ErrSessionRevoked):
 				return "", err
+			case err != nil:
+				s.log.Info("a read time is not shown", zap.Error(err))
+				ans.Note = "Read; Telegram did not give the time just now (try again later)."
 			default:
 				ans.ReadAt = s.clock(at)
 			}
@@ -152,7 +159,9 @@ func (s *Service) React(ctx context.Context, c Caller, ref string, id int, emoji
 	switch {
 	case id <= 0:
 		return "", &Error{Code: "bad_message", Words: "message is a message id from telegram_read."}
-	case utf8.RuneCountInString(emoji) > maxEmojiRunes:
+	case utf8.RuneCountInString(emoji) > maxEmojiRunes || strings.IndexFunc(emoji, func(r rune) bool {
+		return unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsSpace(r)
+	}) >= 0:
 		return "", &Error{Code: "bad_reaction", Words: "A reaction is one emoji, such as 👍 or ❤️."}
 	}
 	return s.call(ctx, c, func(ctx context.Context, p *person, l *live) (string, error) {
@@ -168,10 +177,13 @@ func (s *Service) React(ctx context.Context, c Caller, ref string, id int, emoji
 			return "", &Error{Code: "not_reactable", Words: fmt.Sprintf("Message #%d is a service message: it takes "+
 				"no reactions.", id)}
 		}
-		if err := s.reactionTurn(p); err != nil {
+		at, err := s.reactionTurn(p)
+		if err != nil {
 			return "", err
 		}
+		// Reactions keep the same per-chat gap as sends and edits: one change in a chat a second at most.
 		if err := s.sendTurn(ctx, p, ch.peer); err != nil {
+			p.giveBackReaction(at)
 			return "", err
 		}
 		err = l.msgr.React(ctx, ch.peer, id, emoji)
@@ -180,10 +192,12 @@ func (s *Service) React(ctx context.Context, c Caller, ref string, id int, emoji
 			done = "reaction taken away"
 		}
 		if errors.Is(err, tglite.ErrNotModified) {
+			p.giveBackReaction(at)
 			done, err = "unchanged: the message already had this reaction of yours", nil
 		}
 		if err != nil {
-			return "", reactRefusal(err, ch, id, emoji)
+			p.giveBackReaction(at)
+			return "", reactRefusal(err, ch, id)
 		}
 		out, _ := s.message(m, ent, l.self)
 		ans := struct {
@@ -200,29 +214,37 @@ func (s *Service) React(ctx context.Context, c Caller, ref string, id int, emoji
 	})
 }
 
-// reactionTurn counts a reaction against the person's hourly limit, or refuses it.
-func (s *Service) reactionTurn(p *person) error {
+// reactionTurn counts a reaction against the person's hourly limit, or refuses it; at is the count, for
+// giveBackReaction.
+func (s *Service) reactionTurn(p *person) (at time.Time, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := s.now()
 	p.reactions = recent(p.reactions, now)
 	if len(p.reactions) >= s.cfg.ReactionsPerHour {
-		return &Error{Code: "reaction_limit", Words: fmt.Sprintf("%d reactions were set through the assistant in the "+
+		return at, &Error{Code: "reaction_limit", Words: fmt.Sprintf("%d reactions were set through the assistant in the "+
 			"last hour, the most it allows. The next one can go in %d minutes.", s.cfg.ReactionsPerHour,
 			int((time.Hour-now.Sub(p.reactions[0])).Minutes())+1)}
 	}
 	p.reactions = append(p.reactions, now)
-	return nil
+	return now, nil
+}
+
+// giveBackReaction un-counts the reaction counted at at: it changed nothing.
+func (p *person) giveBackReaction(at time.Time) {
+	p.mu.Lock()
+	p.reactions = forget(p.reactions, at)
+	p.mu.Unlock()
 }
 
 // reactRefusal names Telegram's refusals of a reaction in the words the person hears; other errors pass on.
-func reactRefusal(err error, ch *chat, id int, emoji string) error {
+func reactRefusal(err error, ch *chat, id int) error {
 	n := "#" + strconv.Itoa(id)
 	switch {
 	case errors.Is(err, tglite.ErrReactionInvalid):
-		return &Error{Code: "reaction_not_allowed", Words: "Telegram refused the reaction " + emoji + " in " +
-			ch.title + ": the chat does not allow it (each chat picks its reactions; only standard emoji work " +
-			"here). Nothing changed."}
+		return &Error{Code: "reaction_not_allowed", Words: "Telegram refused this reaction in chat " + ch.ref +
+			": the chat does not allow it (each chat picks its reactions; only standard emoji work here). " +
+			"Nothing changed."}
 	case errors.Is(err, tglite.ErrReactionsTooMany):
 		return &Error{Code: "too_many_reactions", Words: "Message " + n + " has as many different reactions as it " +
 			"may: choose one that is already on it. Nothing changed."}
@@ -230,8 +252,8 @@ func reactRefusal(err error, ch *chat, id int, emoji string) error {
 		return &Error{Code: "no_message", Words: "Telegram refused: message " + n + " no longer exists or takes no " +
 			"reactions. Nothing changed."}
 	case errors.Is(err, tglite.ErrWriteForbidden):
-		return &Error{Code: "cannot_react", Words: "Telegram refused: you may not react in " + ch.title + " now. " +
-			"Nothing changed."}
+		return &Error{Code: "cannot_react", Words: "Telegram refused: you may not react in chat " + ch.ref +
+			" now. Nothing changed."}
 	}
 	return err
 }

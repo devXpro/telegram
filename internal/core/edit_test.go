@@ -74,7 +74,7 @@ func TestEditOwnMessage(t *testing.T) {
 	require.Contains(t, draft, "Link preview: none, as the message has none now")
 	require.Empty(t, w.fake.Edits(), "a draft changes nothing")
 
-	require.Equal(t, "Edited message #"+n+" in Bob Builder ("+w.bobRef+").", w.applyEdit(draft))
+	require.Equal(t, "Edited message #"+n+" in chat "+w.bobRef+".", w.applyEdit(draft))
 	edits := w.fake.Edits()
 	require.Len(t, edits, 1)
 	require.Equal(t, "See you at 7", edits[0].Text)
@@ -119,7 +119,7 @@ func TestEditRefusals(t *testing.T) {
 		"a contact":       {w.bobRef, contact, "x", "not_editable", "is a contact: only a text, or the caption"},
 		"a dice":          {w.bobRef, sticker, "x", "not_editable", "is a dice: only a text"},
 		"service":         {w.famRef, service, "x", "not_editable", "is a service message"},
-		"no such message": {w.bobRef, 9999, "x", "no_message", "There is no message #9999 in Bob Builder"},
+		"no such message": {w.bobRef, 9999, "x", "no_message", "There is no message #9999 in chat " + w.bobRef},
 		"another chat's":  {w.famRef, mine, "x", "no_message", "its id is from another chat"},
 		"the same text":   {w.bobRef, mine, "mine", "not_modified", "already says exactly this"},
 		"an empty text":   {w.bobRef, mine, "  ", "empty", "A text message cannot be emptied"},
