@@ -6,8 +6,8 @@ id: telegram
 name: Telegram
 description: >-
   Your own Telegram account in your assistant: read and search your chats, open their photos and files, and
-  send what you prepared and said yes to. Each person sees only their own Telegram.
-version: "1.1.1"
+  send or edit what you prepared and said yes to. Each person sees only their own Telegram.
+version: "1.2.0"
 http:
   port: 8080
   health: /healthz
@@ -38,6 +38,18 @@ tools:
     description: >-
       Sends a draft the person said yes to, once; the call carries its recipient, text and attachment, and the
       person's approval of it is the yes, so never set it to "always allow".
+    access: write
+  - name: telegram_prepare_edit
+    title: Prepare an edit of your Telegram message
+    description: >-
+      A draft of a new text (or caption) for one of your own sent messages, with the old text beside it; nothing
+      changes.
+    access: write
+  - name: telegram_edit_prepared
+    title: Apply a prepared Telegram edit
+    description: >-
+      Edits the message once, as the draft the person said yes to; the call carries the chat, message and new
+      text, and the person's approval of it is the yes, so never set it to "always allow".
     access: write
   - name: telegram_mark_read
     title: Mark a Telegram chat read

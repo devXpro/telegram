@@ -115,6 +115,8 @@ type message struct {
 	file       *File      // a photo or document of the fake: its media is made with its current file reference
 	fileFlags  []tl.Field // flags of messageMediaDocument (voice, round, video…)
 	action     *tl.Object // a service message's action
+	editDate   int        // when it was last edited, 0 if never
+	entities   []*tl.Object
 }
 
 // Msg adjusts a message Say adds.
@@ -146,6 +148,19 @@ func Service(action *tl.Object) Msg { return func(m *message) { m.action = actio
 
 // At dates the message.
 func At(when time.Time) Msg { return func(m *message) { m.date = int(when.Unix()) } }
+
+// Entities sets the message's formatting entities (messageEntity* objects).
+func Entities(ents ...*tl.Object) Msg { return func(m *message) { m.entities = ents } }
+
+// Edited is an edit the fake received from a client (messages.editMessage) and applied.
+type Edited struct {
+	Account     int64
+	Peer        tglite.Peer
+	ID          int // the message edited
+	Text        string
+	NoWebpage   bool
+	InvertMedia bool
+}
 
 // Sent is a message the fake received from a client.
 type Sent struct {
@@ -218,6 +233,7 @@ type Telegram struct {
 	hooks       map[string][]func()
 	calls       []string
 	sent        []Sent
+	edits       []Edited
 	files       map[int64]*File
 	uploads     map[int64]*upload
 	exports     map[int64]*export
@@ -471,6 +487,36 @@ func (t *Telegram) Sent() []Sent {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return slices.Clone(t.sent)
+}
+
+// Edits returns the edits applied so far.
+func (t *Telegram) Edits() []Edited {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return slices.Clone(t.edits)
+}
+
+// Text returns the current text of account a's message id in its dialog with peer; ok is false when there is none.
+func (t *Telegram) Text(a *Account, peer tglite.Peer, id int) (text string, ok bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, m := range a.dialog(peer).messages {
+		if m.id == id {
+			return m.text, true
+		}
+	}
+	return "", false
+}
+
+// EditText changes account a's message id with peer as if the person edited it in another app.
+func (t *Telegram) EditText(a *Account, peer tglite.Peer, id int, text string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, m := range a.dialog(peer).messages {
+		if m.id == id {
+			m.text, m.editDate = text, int(t.now().Unix())
+		}
+	}
 }
 
 // Unread returns the unread count of account a's dialog with peer.

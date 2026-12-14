@@ -23,7 +23,8 @@ type Invoker interface {
 //
 // Errors are the Invoker's (ErrSessionRevoked, *FloodWaitError, ErrUnavailable… pass through as they are) plus the
 // refusals this layer names: *RefusedError (errors.Is with ErrPeerInvalid, ErrNoAccess, ErrMessageInvalid,
-// ErrReplyInvalid, ErrWriteForbidden, ErrContentRejected, ErrProtectedContent), *UnknownPeerError, and Send's own.
+// ErrReplyInvalid, ErrWriteForbidden, ErrContentRejected, ErrProtectedContent, ErrEditExpired, ErrNotAuthor,
+// ErrNotModified), *UnknownPeerError, and Send's own.
 // Other Telegram refusals stay *tgerr.Error. No error carries a text, a name or a phone number.
 type Messenger struct {
 	inv   Invoker
@@ -72,6 +73,12 @@ var (
 	ErrContentRejected = errors.New("tglite: Telegram refused the content")
 	// ErrProtectedContent: the content is protected (noforwards); also Send's own refusal to re-send it.
 	ErrProtectedContent = errors.New("tglite: the content is protected from saving and forwarding")
+	// ErrEditExpired: the time Telegram allows for editing this message is over (MESSAGE_EDIT_TIME_EXPIRED).
+	ErrEditExpired = errors.New("tglite: the time to edit this message is over")
+	// ErrNotAuthor: only the message's author may edit it (MESSAGE_AUTHOR_REQUIRED).
+	ErrNotAuthor = errors.New("tglite: only the author may edit this message")
+	// ErrNotModified: the edit changes nothing (MESSAGE_NOT_MODIFIED).
+	ErrNotModified = errors.New("tglite: the message already is as the edit would make it")
 )
 
 // refusals maps Telegram's error types to the refusals above.
@@ -135,6 +142,10 @@ var refusals = map[string]error{
 	"ENTITY_MENTION_USER_INVALID": ErrContentRejected,
 
 	"CHAT_FORWARDS_RESTRICTED": ErrProtectedContent,
+
+	"MESSAGE_EDIT_TIME_EXPIRED": ErrEditExpired,
+	"MESSAGE_AUTHOR_REQUIRED":   ErrNotAuthor,
+	"MESSAGE_NOT_MODIFIED":      ErrNotModified,
 }
 
 // RefusedError is a Telegram refusal this layer names: Kind is one of ErrPeerInvalid… ErrProtectedContent, Err the

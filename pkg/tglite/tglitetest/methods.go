@@ -82,6 +82,8 @@ func (t *Telegram) handle(key *authKey, dc int, req *tl.Object) (tl.Value, error
 		return t.send(a, req, false)
 	case "messages.sendMedia":
 		return t.send(a, req, true)
+	case "messages.editMessage":
+		return t.edit(a, req)
 	case "messages.readHistory":
 		return t.readHistory(a, req)
 	case "channels.readHistory":
@@ -384,6 +386,12 @@ func (t *Telegram) messageObject(m *message) *tl.Object {
 	if m.fwdName != "" {
 		o.Fields = append(o.Fields, tl.F("fwd_from", tl.Obj("messageFwdHeader", tl.F("from_name", m.fwdName),
 			tl.F("date", m.date))))
+	}
+	if m.editDate != 0 {
+		o.Fields = append(o.Fields, tl.F("edit_date", m.editDate))
+	}
+	if len(m.entities) > 0 {
+		o.Fields = append(o.Fields, tl.F("entities", m.entities))
 	}
 	switch {
 	case m.file != nil:
@@ -780,6 +788,58 @@ func (t *Telegram) send(a *Account, req *tl.Object, media bool) (tl.Value, error
 	return tl.Obj("updates", tl.F("updates", []*tl.Object{
 		tl.Obj("updateMessageID", tl.F("id", m.id), tl.F("random_id", rid)), upd,
 	}), tl.F("users", users), tl.F("chats", chats), tl.F("date", m.date), tl.F("seq", 0)), nil
+}
+
+// editTimeLimit is Telegram's default edit_time_limit: 48 hours, except in Saved Messages.
+const editTimeLimit = 48 * 60 * 60
+
+// edit answers messages.editMessage: a text or a caption of the account's own message, as Telegram allows it.
+func (t *Telegram) edit(a *Account, req *tl.Object) (tl.Value, error) {
+	d, err := t.dialogOf(a, objOf(req, "peer"))
+	if err != nil {
+		return nil, err
+	}
+	id := intOf(req, "id")
+	var m *message
+	for _, x := range d.messages {
+		if x.id == id {
+			m = x
+		}
+	}
+	text := strOf(req, "message")
+	captioned := m != nil && (m.file != nil || m.media != nil)
+	switch {
+	case m == nil, m.action != nil:
+		return nil, tgerr.New(400, "MESSAGE_ID_INVALID")
+	case !m.out:
+		return nil, tgerr.New(403, "MESSAGE_AUTHOR_REQUIRED")
+	case d.peer != a.Peer().Key() && int(t.now().Unix())-m.date > editTimeLimit:
+		return nil, tgerr.New(400, "MESSAGE_EDIT_TIME_EXPIRED")
+	case !captioned && text == "":
+		return nil, tgerr.New(400, "MESSAGE_EMPTY")
+	case !captioned && utf8.RuneCountInString(text) > 4096:
+		return nil, tgerr.New(400, "MESSAGE_TOO_LONG")
+	case captioned && utf8.RuneCountInString(text) > maxCaption:
+		return nil, tgerr.New(400, "MEDIA_CAPTION_TOO_LONG")
+	case text == m.text && len(m.entities) == 0:
+		return nil, tgerr.New(400, "MESSAGE_NOT_MODIFIED")
+	}
+	if d.peer.Kind == tglite.PeerChannel {
+		if c := t.channels[d.peer.ID]; c.Broadcast && !c.Creator {
+			return nil, tgerr.New(403, "CHAT_WRITE_FORBIDDEN")
+		}
+	}
+	m.text, m.entities, m.editDate = text, nil, int(t.now().Unix())
+	t.edits = append(t.edits, Edited{Account: a.User.ID, Peer: d.peer, ID: id, Text: text,
+		NoWebpage: flagOf(req, "no_webpage"), InvertMedia: flagOf(req, "invert_media")})
+	self := a.Peer()
+	users, chats := t.entities(a, []tglite.Peer{d.peer, self})
+	upd := tl.Obj("updateEditMessage", tl.F("message", t.messageObject(m)), tl.F("pts", 1), tl.F("pts_count", 1))
+	if d.peer.Kind == tglite.PeerChannel {
+		upd.Name = "updateEditChannelMessage"
+	}
+	return tl.Obj("updates", tl.F("updates", []*tl.Object{upd}), tl.F("users", users), tl.F("chats", chats),
+		tl.F("date", m.editDate), tl.F("seq", 0)), nil
 }
 
 // sendMedia turns the InputMedia of a send into the message's media and records how it came.

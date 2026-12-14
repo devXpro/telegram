@@ -157,3 +157,29 @@ func TestSendMedia(t *testing.T) {
 		require.ErrorIs(t, err, c.want, name)
 	}
 }
+
+// TestEdit: messages.editMessage carries the peer, the id and the new plain text, no_webpage and invert_media only
+// when asked; Telegram's refusals of an edit have names.
+func TestEdit(t *testing.T) {
+	ctx := context.Background()
+	bob := Peer{Kind: PeerUser, ID: 2002, AccessHash: 34}
+	f := newMsgrFake(t,
+		msgrStep{method: "messages.editMessage", check: expect(map[string]tl.Value{"peer": inUser(2002, 34),
+			"id": 41, "message": "See you at 7", "no_webpage": true, "invert_media": nil, "entities": nil}),
+			reply: msgrDecoded(t, z("updatesTooLong"))},
+		msgrStep{method: "messages.editMessage", check: expect(map[string]tl.Value{"no_webpage": nil,
+			"invert_media": true, "message": ""}), reply: msgrDecoded(t, z("updatesTooLong"))},
+		msgrStep{method: "messages.editMessage", err: tgerr.New(400, "MESSAGE_EDIT_TIME_EXPIRED")},
+		msgrStep{method: "messages.editMessage", err: tgerr.New(403, "MESSAGE_AUTHOR_REQUIRED")},
+		msgrStep{method: "messages.editMessage", err: tgerr.New(400, "MESSAGE_NOT_MODIFIED")},
+		msgrStep{method: "messages.editMessage", err: tgerr.New(400, "MESSAGE_ID_INVALID")},
+	)
+	m := NewMessenger(f, nil, nil)
+	require.NoError(t, m.Edit(ctx, bob, 41, Edit{Text: "See you at 7", NoPreview: true}))
+	require.NoError(t, m.Edit(ctx, bob, 42, Edit{InvertMedia: true}))
+	for _, want := range []error{ErrEditExpired, ErrNotAuthor, ErrNotModified, ErrMessageInvalid} {
+		require.ErrorIs(t, m.Edit(ctx, bob, 43, Edit{Text: "x"}), want)
+	}
+	require.ErrorIs(t, m.Edit(ctx, bob, 0, Edit{Text: "x"}), ErrMessageInvalid, "no request without an id")
+	require.ErrorIs(t, m.Edit(ctx, Peer{Kind: PeerUser, ID: 4242}, 1, Edit{Text: "x"}), ErrUnknownPeer)
+}

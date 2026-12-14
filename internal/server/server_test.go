@@ -359,7 +359,8 @@ func TestManifestMatchesTheModule(t *testing.T) {
 		names = append(names, tool.Name)
 	}
 	require.Equal(t, []string{"telegram_chats", "telegram_read", "telegram_search", "telegram_media",
-		"telegram_prepare_message", "telegram_send_prepared", "telegram_mark_read"}, names)
+		"telegram_prepare_message", "telegram_send_prepared", "telegram_prepare_edit", "telegram_edit_prepared",
+		"telegram_mark_read"}, names)
 }
 
 func TestInstructions(t *testing.T) {
@@ -463,6 +464,7 @@ func TestPeopleSeeOnlyTheirOwn(t *testing.T) {
 		"telegram_prepare_message": {"chat": ref, "text": "hi"},
 		"telegram_mark_read":       {"chat": ref},
 		"telegram_media":           {"ref": ref + "/1"},
+		"telegram_prepare_edit":    {"chat": ref, "message": 1, "text": "hi"},
 	} {
 		text, refused := call(t, cs, tool, args)
 		require.True(t, refused, tool)
@@ -520,6 +522,45 @@ func TestPrepareAndSendOverMCP(t *testing.T) {
 	require.Len(t, r.fake.Sent(), 1)
 }
 
+// TestPrepareAndEditOverMCP: an edit draft of the person's own message, their yes, one edit; the edit's arguments
+// carry the chat, the message and the new text, copied from the draft; another person cannot apply it.
+func TestPrepareAndEditOverMCP(t *testing.T) {
+	r := newRig(t, rigOptions{})
+	a := r.fake.AddAccount("+99966 2 0001", "Anna", "Test", "")
+	bob := r.fake.AddUser("Bob", "Builder", false)
+	id := r.fake.Say(a, bob.Peer(), nil, "See you at 6")
+	theirs := r.fake.Say(a, bob.Peer(), bob, "ok")
+	r.connect("per_anna", a)
+	cs := r.mcp("per_anna")
+	ref := "u" + strconv.FormatInt(bob.ID, 10)
+
+	text, refused := call(t, cs, "telegram_prepare_edit", map[string]any{"chat": ref, "message": theirs, "text": "x"})
+	require.True(t, refused)
+	require.Contains(t, text, "is not yours")
+
+	draft := ok(t, cs, "telegram_prepare_edit", map[string]any{"chat": ref, "message": id, "text": "See you at 7"})
+	require.Contains(t, draft, "Old text:\nSee you at 6\n\nNew text:\nSee you at 7\n")
+	var args map[string]any
+	require.NoError(t, json.Unmarshal([]byte(draft[strings.LastIndexByte(draft, '\n')+1:]), &args), draft)
+	require.Equal(t, map[string]any{"draft": args["draft"], "chat": ref, "to": "Bob Builder", "message": float64(id),
+		"text": "See you at 7"}, args)
+	require.Empty(t, r.fake.Edits(), "preparing changes nothing")
+
+	text, refused = call(t, cs, "telegram_edit_prepared", map[string]any{"draft": args["draft"]})
+	require.True(t, refused, text)
+	require.Contains(t, text, "missing properties")
+	_, refused = call(t, r.mcp("per_olga"), "telegram_edit_prepared", args)
+	require.True(t, refused, "another person of the family cannot apply it")
+	require.Empty(t, r.fake.Edits())
+
+	require.Contains(t, ok(t, cs, "telegram_edit_prepared", args), "Edited message #"+strconv.Itoa(id))
+	got, _ := r.fake.Text(a, bob.Peer(), id)
+	require.Equal(t, "See you at 7", got)
+	_, refused = call(t, cs, "telegram_edit_prepared", args)
+	require.True(t, refused, "an edit draft is applied once")
+	require.Len(t, r.fake.Edits(), 1)
+}
+
 // sendArgs are the arguments of telegram_send_prepared as the draft's answer gives them, on its last line.
 func sendArgs(t *testing.T, draft string) map[string]any {
 	t.Helper()
@@ -566,7 +607,14 @@ func TestSendBindsTheYes(t *testing.T) {
 	require.Contains(t, tools["telegram_send_prepared"].Description, "verbatim")
 	require.Contains(t, tools["telegram_send_prepared"].Description, "⟦U+…⟧ escapes")
 	m := manifest(t)
-	for _, name := range []string{"telegram_send_prepared", "telegram_mark_read"} {
+	raw, err = json.Marshal(tools["telegram_edit_prepared"].InputSchema)
+	require.NoError(t, err)
+	schema.Properties, schema.Required = nil, nil
+	require.NoError(t, json.Unmarshal(raw, &schema))
+	require.ElementsMatch(t, []string{"draft", "chat", "to", "message", "text"}, slices.Collect(maps.Keys(schema.Properties)))
+	require.ElementsMatch(t, []string{"draft", "chat", "to", "message"}, schema.Required)
+	require.Contains(t, tools["telegram_edit_prepared"].Description, "verbatim")
+	for _, name := range []string{"telegram_send_prepared", "telegram_edit_prepared", "telegram_mark_read"} {
 		require.Contains(t, tools[name].Description, `must never be set to "always allow"`, name)
 		i := slices.IndexFunc(m.Tools, func(mt contract.Tool) bool { return mt.Name == name })
 		require.Contains(t, m.Tools[i].Description, `never set it to "always allow"`, name)

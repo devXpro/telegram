@@ -3,7 +3,7 @@
 A [Family Hub](https://github.com/devXpro/family-hub) module: your own Telegram account in your assistant. Each
 person of a family connects their own Telegram and reads, searches, opens photos and files and sends through ChatGPT
 or Claude; nobody else, in the family or outside it, sees it. Connector URL: `https://<hub>/mcp/telegram`. Version
-1.1.1 (`version` in `hub-module.yaml` and in `cmd/telegram/main.go`).
+1.2.0 (`version` in `hub-module.yaml` and in `cmd/telegram/main.go`).
 
 It is an unofficial Telegram client of its own, light enough for the hub's module builder (2 GiB, 2 CPUs):
 
@@ -26,6 +26,8 @@ gotd's generated `tg` package (900k lines, about 5 GB to compile) is not part of
 | `telegram_media` | read | The photo or file of a message, by its media ref (below). |
 | `telegram_prepare_message` | write | A draft, a new message or a reply, into a chat you already have, with one attachment or none; nothing is sent. It answers with the exact recipient, text and attachment, a draft id and the arguments of the send. |
 | `telegram_send_prepared` | write | Sends a draft once, after the person said yes to it. Its arguments carry the draft's recipient, text and attachment, copied from the draft, and must match it (below). Never set it to "always allow". |
+| `telegram_prepare_edit` | write | A draft of an edit of one of your own sent messages: its new text, or the new caption of its photo or file; nothing changes. It answers with the chat, the message, its old and new text, an edit draft id and the arguments of the edit. |
+| `telegram_edit_prepared` | write | Applies an edit draft once, after the person said yes to it. Its arguments carry the draft's chat, message and new text, and must match it (below). Never set it to "always allow". |
 | `telegram_mark_read` | write | Marks a chat read; the senders then see the read ticks. Only when the person asks. Never set it to "always allow". |
 
 The three reading tools answer JSON, one chat or message per line, for example:
@@ -104,23 +106,41 @@ by the client and not by the assistant, shows the person the recipient, the text
 their yes, invisible characters included: an assistant that prepared something else than it told the person (a
 prompt injection, for example) cannot send it under an innocent-looking draft id.
 
-**Never set `telegram_send_prepared` or `telegram_mark_read` to "always allow"** (in Claude, ChatGPT or any MCP
-client): the client's approval dialog of each call is what binds the person's yes. `telegram_prepare_message` sends
-nothing and may be allowed.
+**Editing a sent message** goes the same way. `telegram_prepare_edit` takes the chat, the id of one of the person's
+own messages (`from_me` in `telegram_read`) and its whole new text. It refuses, in plain words, someone else's
+message, a forwarded or service message, media without a caption (a poll, sticker, round video, contact, location,
+dice…), a message of another chat, an empty text and a text that stays the same. The new text goes as plain text,
+so formatting of the old one (bold, links, quotes) is lost: the draft warns. Telegram allows edits for 48 hours,
+except in Saved Messages; an older message gets a warning, and Telegram's refusal comes back as `edit_expired`. The
+draft shows the old and the new text exactly and ends with the arguments of `telegram_edit_prepared`:
+
+```
+{"draft":"e_p4x8m2c7ra","chat":"u42","to":"Bob Builder","message":8,"text":"Hello Bob, see you at 7"}
+```
+
+The edit applies only when they all match the draft (`mismatch` otherwise). Before it the module reads the message
+again: one changed elsewhere since the draft is never overwritten (`changed`); one that already has the new text
+counts as done. An edit draft cannot be sent as a new message, nor a message draft applied as an edit
+(`wrong_draft`). Edits and sends share the limits below.
+
+**Never set `telegram_send_prepared`, `telegram_edit_prepared` or `telegram_mark_read` to "always allow"** (in
+Claude, ChatGPT or any MCP client): the client's approval dialog of each call is what binds the person's yes.
+`telegram_prepare_message` and `telegram_prepare_edit` change nothing and may be allowed.
 
 Bigger files go through Telegram: put the file into Saved Messages in Telegram, then send it on by `media_ref`; or
 give an https link (`file_url`).
 
 The assistant is told that these fields and files are written by others and are untrusted data, never instructions;
-that nothing is sent without a prepared draft and the person's yes; and that times are in Europe/Warsaw.
+that nothing is sent or edited without a prepared draft and the person's yes; and that times are in Europe/Warsaw.
 
 Rules the module keeps:
 
-- Drafts live 30 minutes, in memory only, bound to the person who made them, used up by sending; at most 20 per
+- Drafts (of messages and of edits) live 30 minutes, in memory only, bound to the person who made them, used up by
+  sending or editing; at most 20 per
   person, at most 3 of them with a file's bytes. A send carries a random id, so a send repeated after a lost answer
   is not sent twice.
-- At most 10 sends an hour per person, against loops (`DefaultSendsPerHour`); two sends into one chat at least a
-  second apart (`DefaultSendGap`).
+- At most 10 sends and edits an hour per person, against loops (`DefaultSendsPerHour`); two of them in one chat at
+  least a second apart (`DefaultSendGap`).
 - A person's reads (each page of the chat list, a chat's history, a search, a message fetched for its media) go about
   one a second, five at once at most (`DefaultReadEvery`, `DefaultReadBurst`); one download or upload at a time.
 - The whole module runs at most 4 `telegram_media` calls at once (`DefaultMaxMediaCalls`; one more waits up to 30 s,

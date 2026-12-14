@@ -111,6 +111,47 @@ func (m *Messenger) Send(ctx context.Context, peer Peer, out Outgoing) (Sent, er
 	return Sent{ID: id, Date: unixTime(date), RandomID: out.RandomID}, nil
 }
 
+// Edit is a new text for a message the person sent.
+type Edit struct {
+	// Text is the message's new text, or the new caption of its media. Sent as plain text: no entities, no markup;
+	// the old text's formatting is gone after the edit.
+	Text string
+	// NoPreview edits a text without a link preview (messages.editMessage's no_webpage). Leave it unset for a message
+	// with media.
+	NoPreview bool
+	// InvertMedia keeps a link preview above the text (invert_media), as the message had it.
+	InvertMedia bool
+}
+
+// Edit changes the text, or the caption, of message id in peer (messages.editMessage). Telegram decides whether the
+// person may: ErrNotAuthor, ErrEditExpired, ErrNotModified, ErrMessageInvalid, ErrWriteForbidden and
+// ErrContentRejected name its refusals. Repeating an edit is harmless: the second one is ErrNotModified.
+func (m *Messenger) Edit(ctx context.Context, peer Peer, id int, e Edit) error {
+	if id <= 0 {
+		return &RefusedError{Kind: ErrMessageInvalid, Err: tgerr.New(400, "MESSAGE_ID_INVALID")}
+	}
+	in, err := m.peers.InputPeer(ctx, peer)
+	if err != nil {
+		return err
+	}
+	args := []tl.Field{tl.F("peer", in), tl.F("id", id), tl.F("message", e.Text)}
+	if e.NoPreview {
+		args = append(args, tl.F("no_webpage", true))
+	}
+	if e.InvertMedia {
+		args = append(args, tl.F("invert_media", true))
+	}
+	v, err := m.call(ctx, "messages.editMessage", args...)
+	if err != nil {
+		return err
+	}
+	if o, ok := v.(*tl.Object); ok {
+		m.learn(ctx, entitiesOfAnswer(o), nil)
+	}
+	m.log.Debug("edit: done")
+	return nil
+}
+
 // newRandomID is 63 random bits, never zero.
 func newRandomID() int64 {
 	for {
