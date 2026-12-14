@@ -133,6 +133,32 @@
     "person_delete": {
       "type": "boolean",
       "description": "Serve DELETE /hub/v1/person/{person}: the hub erases a person who was removed or deactivated."
+    },
+    "notify": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "enum": ["alert", "call"] },
+      "description": "What the module may send to people's devices: serve GET /hub/v1/outbox, POST /hub/v1/outbox/ack and POST /hub/v1/notify/result."
+    },
+    "tab": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["title", "icon"],
+      "description": "A tab of the module's own in the hub's apps: serve GET /hub/v1/tab and POST /hub/v1/tab/action.",
+      "properties": {
+        "title": {
+          "type": "object",
+          "required": ["en"],
+          "additionalProperties": { "type": "string", "minLength": 1, "maxLength": 20 }
+        },
+        "icon": {
+          "enum": ["airplane", "alarm", "banknote", "bell", "bolt", "book", "calendar", "car", "cart", "chart",
+            "checklist", "clock", "creditcard", "doc", "dumbbell", "folder", "fork", "gear", "heart", "house", "leaf",
+            "list", "mail", "map", "message", "pawprint", "people", "person", "phone", "photo", "pill", "school", "star",
+            "wallet"]
+        }
+      }
     }
   },
   "$defs": {

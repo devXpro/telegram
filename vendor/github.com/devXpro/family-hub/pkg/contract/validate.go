@@ -97,6 +97,8 @@ func Validate(m Manifest) []Problem {
 	validateSetup(&ps, m)
 	validateSecrets(&ps, m.Secrets)
 	validateLimits(&ps, m.Limits)
+	validateNotify(&ps, m.Notify)
+	validateTab(&ps, m.Tab)
 	return ps.list
 }
 
@@ -118,8 +120,9 @@ func validateHTTP(ps *problems, h HTTP) {
 }
 
 // hubAPINames are the first segments of the hub's own routes under /api (its sign-in, account, admin and OAuth
-// consent API). A module with http.api is reached at /api/<id>/..., so its id must not be one of them.
-var hubAPINames = []string{"account", "admin", "auth", "me", "oauth"}
+// consent API, and the public call API of notifications). A module with http.api is reached at /api/<id>/..., so its
+// id must not be one of them.
+var hubAPINames = []string{"account", "admin", "auth", "me", "notify", "oauth"}
 
 // IsHubAPIName reports whether id is the first segment of one of the hub's own routes under /api, which no module
 // with http.api may have as its id.
