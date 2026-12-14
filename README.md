@@ -136,7 +136,7 @@ with name, ref and time, for groups up to 100 members and messages up to 7 days 
 
 **Reactions.** `telegram_react` takes the chat, a message id and one standard emoji, and sets the person's reaction
 at once: there is no draft, the client's approval dialog of the call (chat, message, emoji) is the person's yes.
-It replaces the reaction they had; an empty emoji takes it away; the same one again changes nothing. A chat picks
+It replaces every reaction of theirs on the message; an empty emoji takes it away; the same one again changes nothing. A chat picks
 the reactions it allows: a refused one comes back as `reaction_not_allowed`; custom emoji are not supported.
 `telegram_read` shows each message's reactions (`emoji`, `count`, and `mine` for the person's). At most 30
 reactions an hour per person (`DefaultReactionsPerHour`), apart from sends. Setting `telegram_react` to "always
