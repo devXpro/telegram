@@ -206,10 +206,19 @@ func (v *Verifier) verifyIdentity(r *http.Request, body []byte, scope string) (I
 	}
 	return v.verify(r, body, IdentityHeader, func(c IdentityClaims) error {
 		switch {
-		case c.Account == "" || c.Subject == "":
-			return errors.New("no acc or sub")
 		case c.Scope != scope:
 			return fmt.Errorf("scope %q does not fit this endpoint (%q)", c.Scope, scope)
+		case scope == ScopeOutbox:
+			// The outbox is about the module as a whole: the hub's token names nobody.
+			if c.Client != ClientHub {
+				return fmt.Errorf("clt %q does not fit scope %q", c.Client, c.Scope)
+			}
+			if c.Account != "" || c.Subject != "" || c.Name != "" || c.Role != "" || c.App != "" {
+				return errors.New("an outbox token names no account, person or app")
+			}
+			return nil
+		case c.Account == "" || c.Subject == "":
+			return errors.New("no acc or sub")
 		case (c.Scope == ScopeApp) != (c.Client == ClientApp):
 			return fmt.Errorf("clt %q does not fit scope %q", c.Client, c.Scope)
 		case (c.Client == ClientApp) != (c.App != ""):

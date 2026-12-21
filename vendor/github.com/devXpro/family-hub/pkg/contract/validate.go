@@ -97,6 +97,9 @@ func Validate(m Manifest) []Problem {
 	validateSetup(&ps, m)
 	validateSecrets(&ps, m.Secrets)
 	validateLimits(&ps, m.Limits)
+	validateNotify(&ps, m.Notify)
+	validateTab(&ps, m.Tab)
+	validateForms(&ps, m)
 	return ps.list
 }
 
@@ -118,8 +121,9 @@ func validateHTTP(ps *problems, h HTTP) {
 }
 
 // hubAPINames are the first segments of the hub's own routes under /api (its sign-in, account, admin and OAuth
-// consent API). A module with http.api is reached at /api/<id>/..., so its id must not be one of them.
-var hubAPINames = []string{"account", "admin", "auth", "me", "oauth"}
+// consent API, and the public call API of notifications). A module with http.api is reached at /api/<id>/..., so its
+// id must not be one of them.
+var hubAPINames = []string{"account", "admin", "auth", "me", "notify", "oauth"}
 
 // IsHubAPIName reports whether id is the first segment of one of the hub's own routes under /api, which no module
 // with http.api may have as its id.
@@ -220,11 +224,28 @@ func validateSetup(ps *problems, m Manifest) {
 			ps.add("setup.duplicate", field+".key", "%q appears more than once", f.Key)
 		}
 		seen[f.Key] = true
-		if f.Type != FieldText && f.Type != FieldSecret && f.Type != FieldSealed {
+		switch {
+		case f.Type == FieldDatetime || f.Type == FieldTextarea || f.Type == FieldEmoji || f.Type == FieldChoice ||
+			f.Type == FieldPeople:
+			// Setup sheets older than forms draw a type they do not know as a text input or not at all, so these
+			// types stay in forms, which only clients that know the rule for unknown types ever draw.
+			ps.add("setup.type", field+".type", "%q is for form fields only; a setup field must be %q, %q or %q",
+				f.Type, FieldText, FieldSecret, FieldSealed)
+		case f.Type != FieldText && f.Type != FieldSecret && f.Type != FieldSealed:
 			ps.add("setup.type", field+".type", "must be %q, %q or %q", FieldText, FieldSecret, FieldSealed)
 		}
 		if strings.TrimSpace(f.Label["en"]) == "" {
 			ps.add("setup.label", field+".label", "must have an \"en\" entry")
+		}
+		validateFieldHelp(ps, "setup.help", field+".help", f)
+		validateSeal(ps, "setup.seal", field, f)
+		if f.Seal == SealDevice && f.Type == FieldSealed {
+			ps.add("setup.seal", field+".seal", "only a field of a module form may be sealed to the device: the web "+
+				"app fills the setup, and it cannot")
+		}
+		validateAutocomplete(ps, "setup.autocomplete", field+".autocomplete", f)
+		if f.Scan != "" || f.Pins != "" || len(f.Options) > 0 {
+			ps.add("setup.field", field, "scan, pins and options belong to the fields of a module form only")
 		}
 		switch {
 		case len(m.SetupSteps) == 0 && f.Step != "":
@@ -239,6 +260,19 @@ func validateSetup(ps *problems, m Manifest) {
 			ps.add("setup.errors", field, "the code must match %s", reCode)
 		}
 		validateSetupTexts(ps, "setup.errors", field, m.SetupErrors[code])
+	}
+}
+
+// validateSeal checks a field's seal target (SetupField.Seal): empty, SealModule or SealDevice, and only on a
+// FieldSealed field. A form field (Form.Fields) follows the same rule under its own code; only the setup refuses
+// SealDevice on top (validateSetup).
+func validateSeal(ps *problems, code, field string, f SetupField) {
+	switch {
+	case f.Seal == "":
+	case f.Seal != SealModule && f.Seal != SealDevice:
+		ps.add(code, field+".seal", "must be %q or %q", SealModule, SealDevice)
+	case f.Type != FieldSealed:
+		ps.add(code, field+".seal", "only a field of type %q may name where it is sealed", FieldSealed)
 	}
 }
 

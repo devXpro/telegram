@@ -6,6 +6,10 @@
 // Label(module, account, person, field, kid), and sends Prefix + kid + "." + base64url (no padding) of the
 // ciphertext. The hub accepts nothing else for a sealed field (Valid), and the module opens it with Open. The label
 // binds the ciphertext to one module, account, person, field and key: replayed anywhere else, it fails to open.
+//
+// A sealed field of a module form (contract.Form) has the same key, form and checks, under its own label,
+// FormLabel(module, account, person, form, field, kid), which no setup label equals: SealForm and OpenForm. A value
+// sealed for a setup field does not open as a form field, nor for another form, and the reverse.
 package sealed
 
 import (
@@ -67,9 +71,16 @@ func (k *KeyPair) Public() contract.SealKey {
 	return contract.SealKey{KID: k.kid, Alg: Alg, SPKI: base64.StdEncoding.EncodeToString(der)}
 }
 
-// Label is the RSA-OAEP label a value of field is sealed with, for person of account at module, to key kid.
+// Label is the RSA-OAEP label a value of setup field is sealed with, for person of account at module, to key kid.
 func Label(module, account, person, field, kid string) []byte {
 	return []byte("fh-sealed/v1|" + module + "|" + account + "|" + person + "|" + field + "|" + kid)
+}
+
+// FormLabel is the RSA-OAEP label a value of field of form is sealed with, for person of account at module, to key
+// kid. Its first part differs from Label's, and no part holds a "|" (module, form and field ids, the hub's account
+// and person ids and key ids cannot), so no form label is ever a setup label or the label of another form or field.
+func FormLabel(module, account, person, form, field, kid string) []byte {
+	return []byte("fh-sealed-form/v1|" + module + "|" + account + "|" + person + "|" + form + "|" + field + "|" + kid)
 }
 
 // ParseValue splits a sealed value into its key id and ciphertext. It checks the form only, not the key.
@@ -102,6 +113,16 @@ func Valid(value string) bool {
 // Open decrypts value with k for field of person in account at module. A value sealed to another key gives
 // ErrUnknownKey. The caller owns the plaintext and should overwrite it as soon as it is used.
 func Open(k *KeyPair, value, module, account, person, field string) ([]byte, error) {
+	return open(k, value, func(kid string) []byte { return Label(module, account, person, field, kid) })
+}
+
+// OpenForm is Open for a value of field of form (FormLabel). A value sealed for a setup field, another form or
+// another field gives ErrOpen.
+func OpenForm(k *KeyPair, value, module, account, person, form, field string) ([]byte, error) {
+	return open(k, value, func(kid string) []byte { return FormLabel(module, account, person, form, field, kid) })
+}
+
+func open(k *KeyPair, value string, label func(kid string) []byte) ([]byte, error) {
 	kid, ciphertext, err := ParseValue(value)
 	if err != nil {
 		return nil, err
@@ -109,7 +130,7 @@ func Open(k *KeyPair, value, module, account, person, field string) ([]byte, err
 	if kid != k.kid {
 		return nil, ErrUnknownKey
 	}
-	plain, err := rsa.DecryptOAEP(sha256.New(), nil, k.priv, ciphertext, Label(module, account, person, field, kid))
+	plain, err := rsa.DecryptOAEP(sha256.New(), nil, k.priv, ciphertext, label(kid))
 	if err != nil {
 		return nil, ErrOpen
 	}
@@ -119,11 +140,20 @@ func Open(k *KeyPair, value, module, account, person, field string) ([]byte, err
 // Seal does what the browser does: it encrypts plain to key for field of person in account at module. For tests and
 // for clients written in Go.
 func Seal(key contract.SealKey, plain []byte, module, account, person, field string) (string, error) {
+	return seal(key, plain, Label(module, account, person, field, key.KID))
+}
+
+// SealForm is Seal for a value of field of form (FormLabel).
+func SealForm(key contract.SealKey, plain []byte, module, account, person, form, field string) (string, error) {
+	return seal(key, plain, FormLabel(module, account, person, form, field, key.KID))
+}
+
+func seal(key contract.SealKey, plain, label []byte) (string, error) {
 	pub, err := parseKey(key)
 	if err != nil {
 		return "", err
 	}
-	ciphertext, err := rsa.EncryptOAEP(sha256.New(), rand.Reader, pub, plain, Label(module, account, person, field, key.KID))
+	ciphertext, err := rsa.EncryptOAEP(sha256.New(), rand.Reader, pub, plain, label)
 	if err != nil {
 		return "", fmt.Errorf("sealed: encrypt: %w", err)
 	}
