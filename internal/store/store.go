@@ -55,4 +55,7 @@ type Store interface {
 	DeleteAccount(ctx context.Context, account string) error
 	// Ping checks that the store answers.
 	Ping(ctx context.Context) error
+	// Usage is the bytes the store keeps for each account (the BSON size of its records) and the bytes that belong
+	// to no account (shared): sizes only, for the hub's GET /hub/v1/usage. An account with nothing kept is absent.
+	Usage(ctx context.Context) (accounts map[string]int64, shared int64, err error)
 }

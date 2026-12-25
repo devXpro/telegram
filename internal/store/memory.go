@@ -5,6 +5,8 @@ import (
 	"context"
 	"slices"
 	"sync"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 // Memory is a Store in memory, for tests.
@@ -149,6 +151,27 @@ func (m *Memory) DeleteAccount(_ context.Context, account string) error {
 
 // Ping implements Store.
 func (m *Memory) Ping(context.Context) error { return nil }
+
+// Usage implements Store: the BSON size of each person's record as Mongo keeps it, by account.
+func (m *Memory) Usage(context.Context) (map[string]int64, int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	accounts := map[string]int64{}
+	var shared int64
+	for k, p := range m.people {
+		raw, err := bson.Marshal(record{ID: docID(p.Account, p.Person), Account: p.Account, Person: p.Person,
+			Key: p.Key, Session: p.Session, Self: p.Self, State: p.State, Since: p.Since, Peers: m.peers[k]})
+		if err != nil {
+			return nil, 0, err
+		}
+		if p.Account == "" {
+			shared += int64(len(raw))
+		} else {
+			accounts[p.Account] += int64(len(raw))
+		}
+	}
+	return accounts, shared, nil
+}
 
 // Dump returns every byte the store holds, field by field, for tests that look for what must never be stored.
 func (m *Memory) Dump() [][]byte {

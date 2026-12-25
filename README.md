@@ -276,6 +276,9 @@ opened, turned into the SRP proof, wiped), the phone number, login codes, messag
 files, downloaded media. The sealing key lives only in memory and is replaced every hour; the previous one still
 opens values for 15 minutes, an unknown one answers `key_expired`.
 
+The hub's `GET /hub/v1/usage` (scope `usage`) gets only sizes: the BSON bytes of each account's records (`$bsonSize`
+summed by `acc`) and of what belongs to no account, measured at most every 5 minutes. Nothing is kept in files.
+
 Logs never hold the phone, a code, the password, SRP values, keys, salts, message texts, chat names, file names,
 file bytes or links; the client logs through its own redacting adapter. The tests prove it with markers (a password,
 the code, the number, texts, names, file contents) that go through a whole login, the tools and the attachments and

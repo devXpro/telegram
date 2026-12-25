@@ -144,4 +144,40 @@ func Run(t *testing.T, open func(t *testing.T) store.Store) {
 		require.NoError(t, s.DeleteAccount(ctx, "acc_a"), "twice is fine")
 		require.NoError(t, s.Ping(ctx))
 	})
+
+	t.Run("usage", func(t *testing.T) {
+		s := open(t)
+		accounts, shared, err := s.Usage(ctx)
+		require.NoError(t, err)
+		assert.Empty(t, accounts, "an empty store")
+		assert.Zero(t, shared)
+
+		bob := alice
+		bob.Person = "per_2"
+		other := alice
+		other.Account = "acc_b"
+		for _, p := range []store.Person{alice, bob, other} {
+			require.NoError(t, s.Put(ctx, p))
+		}
+		accounts, shared, err = s.Usage(ctx)
+		require.NoError(t, err)
+		require.Len(t, accounts, 2)
+		a, b := accounts["acc_a"], accounts["acc_b"]
+		assert.Positive(t, b)
+		assert.Greater(t, a, b, "two people take more than one")
+		assert.Less(t, a, 2*b+16, "about twice one record")
+		assert.Zero(t, shared, "every record is an account's")
+
+		peers := make([]byte, 1000)
+		require.NoError(t, s.SetPeers(ctx, "acc_b", "per_1", peers))
+		accounts, _, err = s.Usage(ctx)
+		require.NoError(t, err)
+		assert.GreaterOrEqual(t, accounts["acc_b"], b+1000, "the peer cache counts")
+		assert.Equal(t, a, accounts["acc_a"], "another account's peers do not")
+
+		require.NoError(t, s.DeleteAccount(ctx, "acc_a"))
+		accounts, _, err = s.Usage(ctx)
+		require.NoError(t, err)
+		assert.NotContains(t, accounts, "acc_a", "a deleted account keeps nothing")
+	})
 }

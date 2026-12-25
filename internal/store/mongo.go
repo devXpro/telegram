@@ -191,6 +191,43 @@ func (m *Mongo) Ping(ctx context.Context) error {
 	return nil
 }
 
+// Usage implements Store: one $group per collection sums the BSON size of its documents by account ("acc"); a
+// document without one, and every other collection of the database, is shared.
+func (m *Mongo) Usage(ctx context.Context) (map[string]int64, int64, error) {
+	names, err := m.db.ListCollectionNames(ctx, bson.M{})
+	if err != nil {
+		return nil, 0, fmt.Errorf("store: listing collections: %w", err)
+	}
+	accounts := map[string]int64{}
+	var shared int64
+	for _, n := range names {
+		var by any // nil: the whole collection is shared
+		if n == people {
+			by = "$acc"
+		}
+		cur, err := m.db.Collection(n).Aggregate(ctx, mongo.Pipeline{{{Key: "$group", Value: bson.M{
+			"_id": by, "bytes": bson.M{"$sum": bson.M{"$bsonSize": "$$ROOT"}}}}}})
+		if err != nil {
+			return nil, 0, fmt.Errorf("store: measuring %s: %w", n, err)
+		}
+		var groups []struct {
+			ID    bson.RawValue `bson:"_id"`
+			Bytes int64         `bson:"bytes"`
+		}
+		if err := cur.All(ctx, &groups); err != nil {
+			return nil, 0, fmt.Errorf("store: measuring %s: %w", n, err)
+		}
+		for _, g := range groups {
+			if acc, ok := g.ID.StringValueOK(); ok && acc != "" {
+				accounts[acc] += g.Bytes
+			} else {
+				shared += g.Bytes
+			}
+		}
+	}
+	return accounts, shared, nil
+}
+
 // Dump returns every document of every collection as raw BSON, for tests that look for what must never be stored.
 func (m *Mongo) Dump(ctx context.Context) ([][]byte, error) {
 	names, err := m.db.ListCollectionNames(ctx, bson.M{})

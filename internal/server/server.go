@@ -38,11 +38,13 @@ type server struct {
 	svc     *core.Service
 	log     *zap.Logger
 	version string
+	usage   *usageCache
 }
 
 // New returns the module's HTTP handler.
 func New(cfg Config) http.Handler {
-	s := &server{svc: cfg.Service, log: cfg.Log, version: cfg.Version}
+	s := &server{svc: cfg.Service, log: cfg.Log, version: cfg.Version,
+		usage: &usageCache{src: cfg.Service, now: time.Now}}
 	if s.log == nil {
 		s.log = zap.NewNop()
 	}
@@ -61,6 +63,7 @@ func New(cfg Config) http.Handler {
 	mux.Handle("PUT "+contract.PathSetup, setup)
 	mux.Handle("DELETE "+contract.PathAccount, v.Middleware(contract.ScopeDelete)(http.HandlerFunc(s.deleteAccount)))
 	mux.Handle("DELETE "+contract.PathPerson, v.Middleware(contract.ScopeDelete)(http.HandlerFunc(s.deletePerson)))
+	mux.Handle("GET "+pathUsage, v.Middleware(scopeUsage)(http.HandlerFunc(s.serveUsage)))
 	return mux
 }
 

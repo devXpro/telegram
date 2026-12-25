@@ -315,6 +315,16 @@ func TestConformanceWithoutTelegramApp(t *testing.T) {
 	require.Contains(t, text, "not set up")
 }
 
+// TestUsageIsSigned: GET /hub/v1/usage, the hub's sizes of each account, is a door like the others: refused
+// without the hub's identity.
+func TestUsageIsSigned(t *testing.T) {
+	r := newRig(t, rigOptions{})
+	resp, err := http.Get(r.ts.URL + "/hub/v1/usage")
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+}
+
 // TestManifestMatchesTheModule: the manifest's form is the one the module runs, and every setup error the module
 // answers has its texts.
 func TestManifestMatchesTheModule(t *testing.T) {

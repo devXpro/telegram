@@ -254,6 +254,9 @@ func (s *Service) peek(c Caller) *person {
 // Healthy checks the store.
 func (s *Service) Healthy(ctx context.Context) error { return s.st.Ping(ctx) }
 
+// Usage is the bytes the store keeps for each account and the bytes of no account (store.Store.Usage).
+func (s *Service) Usage(ctx context.Context) (map[string]int64, int64, error) { return s.st.Usage(ctx) }
+
 // connectURL is where a person connects their Telegram.
 func (s *Service) connectURL() string {
 	if s.cfg.Issuer == "" {
