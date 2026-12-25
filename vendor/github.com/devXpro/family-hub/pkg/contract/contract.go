@@ -25,6 +25,9 @@ const (
 	ScopeDelete = "delete" // DELETE /hub/v1/account and DELETE /hub/v1/person/{person}
 	ScopeApp    = "app"    // <http.api>/...: a native app with an OAuth token of the person
 	ScopePublic = "public" // <http.api>/public/...: X-Hub-Public only, never in X-Hub-Identity
+	// ScopeUsage is GET /hub/v1/usage of a module with Manifest.Usage (usage.go). Like ScopeOutbox it is about the
+	// module as a whole: its identity has clt hub and no acc, sub, name, role or app.
+	ScopeUsage = "usage"
 )
 
 // Clients a hub-signed request can come from (claim "clt").
@@ -52,6 +55,7 @@ const (
 	PathStatus  = "/hub/v1/status"
 	PathSetup   = "/hub/v1/setup"
 	PathAccount = "/hub/v1/account"
+	PathUsage   = "/hub/v1/usage" // a module with Manifest.Usage: contract.Usage
 )
 
 // PathPerson is DELETE /hub/v1/person/{person}, which a module with person_delete serves: the hub erases one person
@@ -103,6 +107,16 @@ const (
 	// FieldSealed is encrypted in the person's browser to a public key the module publishes (SetupState.Key), so the
 	// hub, the tunnel and every log only ever carry ciphertext. Package sealed has the format and a Go helper.
 	FieldSealed = "sealed"
+	// FieldDatetime is a date and time the apps pick with a date-time picker in the person's time zone, sent as RFC
+	// 3339 with the UTC offset, seconds optional (ParseDatetime). Only a form field may have it, never a setup field.
+	FieldDatetime = "datetime"
+	// The next four are for form fields only, like FieldDatetime (docs/CONTRACT.md, "New field types"). FieldTextarea
+	// is a multi-line text, at most FormMaxTextarea characters. FieldEmoji is one emoji (ValidEmoji). FieldChoice is
+	// one of the field's options, sent as its id. FieldPeople is any number of them, sent as the ids joined by ",".
+	FieldTextarea = "textarea"
+	FieldEmoji    = "emoji"
+	FieldChoice   = "choice"
+	FieldPeople   = "people"
 )
 
 // Scopes of a module's setup (Manifest.SetupScope).
@@ -135,6 +149,9 @@ type Manifest struct {
 	SetupErrors map[string]map[string]string `yaml:"setup_errors,omitempty" json:"setup_errors,omitempty"`
 	Secrets     []string                     `yaml:"secrets,omitempty" json:"secrets,omitempty"`
 	Limits      Limits                       `yaml:"limits,omitempty" json:"limits,omitzero"`
+	// Tunnel is the module's default for when an admin of the hub routes it through a WireGuard tunnel
+	// (docs/CONTRACT.md, "Tunnel"); nil declares nothing.
+	Tunnel *Tunnel `yaml:"tunnel,omitempty" json:"tunnel,omitempty"`
 	// LegacyREST used to open /api/v1/* of the module to a REST client.
 	//
 	// Deprecated: ignored by the hub; kept so that old manifests parse. Nothing is served for it.
@@ -143,6 +160,28 @@ type Manifest struct {
 	// PersonDelete declares DELETE /hub/v1/person/{person} (PathPerson): the hub calls it when a person is removed or
 	// deactivated, and conformance checks it. A module without it keeps a removed person's data until the account goes.
 	PersonDelete bool `yaml:"person_delete,omitempty" json:"person_delete,omitempty"`
+	// Notify lists what the module may send to people's devices, NotifyAlert and/or NotifyCall (notify.go): the module
+	// serves the outbox, and the people get a switch per kind. Empty: the module sends nothing.
+	Notify []string `yaml:"notify,omitempty" json:"notify,omitempty"`
+	// Requests lets the module ask the hub for operations, such as a live session (live.go), over the request channel
+	// (requests.go): the hub keeps a long poll open to GET /hub/v1/requests and posts each result back. Without it the
+	// hub never polls the module.
+	Requests bool `yaml:"requests,omitempty" json:"requests,omitempty"`
+	// Usage declares GET /hub/v1/usage (PathUsage, scope ScopeUsage): the bytes the module keeps for each account and
+	// the bytes that belong to no one (usage.go), for the superadmin's «Ресурсы» page. The hub asks at most every 10
+	// minutes; without it the hub never asks, and the module is "not reporting" there. Needs storage.
+	Usage bool `yaml:"usage,omitempty" json:"usage,omitempty"`
+	// Tab gives the module a tab of its own in the hub's apps (tab.go): the module serves GET /hub/v1/tab.
+	Tab *Tab `yaml:"tab,omitempty" json:"tab,omitempty"`
+	// Forms are the module's own forms (form.go), form id -> form: an action of its tab names one (TabAction.Form) and
+	// the hub's apps draw it natively; the module serves GET and POST /hub/v1/forms/{form}. Needs Tab.
+	Forms map[string]Form `yaml:"forms,omitempty" json:"forms,omitempty"`
+	// Workers are the module's on-demand worker containers (workers.go), kind -> worker: the module asks the hub for
+	// one per person, and each runs the module's image without its secrets, /data or database.
+	Workers map[string]Worker `yaml:"workers,omitempty" json:"workers,omitempty"`
+	// Icon is the module's optional icon.png (IconFile, next to hub-module.yaml), never a field of the YAML: the
+	// deployer reads the file, keeps it only when ValidateIcon passes, and the manifest carries the bytes to the hub.
+	Icon []byte `yaml:"-" json:"icon,omitempty"`
 }
 
 // HTTP is where the module's main process listens.
@@ -178,10 +217,44 @@ type Storage struct {
 type SetupField struct {
 	Key      string            `yaml:"key" json:"key"`
 	Label    map[string]string `yaml:"label" json:"label"` // language code ("ru", "en") -> label
-	Type     string            `yaml:"type" json:"type"`   // FieldText, FieldSecret or FieldSealed
+	Type     string            `yaml:"type" json:"type"`   // FieldText, FieldSecret or FieldSealed; the other types in a form only
 	Required bool              `yaml:"required,omitempty" json:"required,omitempty"`
 	Step     string            `yaml:"step,omitempty" json:"step,omitempty"` // the SetupStep.ID it belongs to, with setup_steps
+	// Seal is where a FieldSealed value is sealed: SealModule (the default, also when empty) or SealDevice (the
+	// person's own phone, confirm.go). Only a FieldSealed field may name one, and SealDevice only a field of a module
+	// form (never a setup field: the web app fills the setup, and it cannot seal to a device).
+	Seal string `yaml:"seal,omitempty" json:"seal,omitempty"`
+	// Autocomplete is an optional autofill hint, one of the tokens of AutocompleteTokens (form.go), e.g. "username" or
+	// "current-password": the web app sets it as the input's autocomplete, the iPhone app as its UITextContentType.
+	Autocomplete string `yaml:"autocomplete,omitempty" json:"autocomplete,omitempty"`
+	// Scan (a FieldText field of a module form only) is ScanQR: the iPhone app offers its camera next to the field and
+	// puts a scanned QR code's text into it unchanged; other clients show the plain field.
+	Scan string `yaml:"scan,omitempty" json:"scan,omitempty"`
+	// Pins (a FieldText field of a module form only, at most one per form) is PinsReceiver: the value is the
+	// fingerprint (confirm.Fingerprint) of a receiver the person is pairing. The phone that submits the form keeps it
+	// for PinsKeepSeconds and checks the module's next confirmation with Trust against it.
+	Pins string `yaml:"pins,omitempty" json:"pins,omitempty"`
+	// Options (FieldChoice and FieldPeople of a module form only) are the static options, at most FormMaxOptions. A
+	// FieldChoice needs them unless the module sends them per opening (FormState.Options), which replace these.
+	Options []FieldOption `yaml:"options,omitempty" json:"options,omitempty"`
+	// Help is an optional line of plain text the apps draw under the input (and use as its accessibility hint):
+	// language code -> 1..FormMaxHelp characters, with an "en" entry when present.
+	Help map[string]string `yaml:"help,omitempty" json:"help,omitempty"`
 }
+
+// FieldOption is one option of a FieldChoice or FieldPeople field of the manifest.
+type FieldOption struct {
+	ID    string            `yaml:"id" json:"id"`                           // the value sent; matches the id pattern of the tab
+	Label map[string]string `yaml:"label" json:"label,omitempty"`           // language code -> label, "en" required
+	Emoji string            `yaml:"emoji,omitempty" json:"emoji,omitempty"` // optional, before the label
+}
+
+// The values of SetupField.Scan and SetupField.Pins.
+const (
+	ScanQR          = "qr"
+	PinsReceiver    = "receiver"
+	PinsKeepSeconds = 600
+)
 
 // SetupStep is one step of a stepped setup form.
 type SetupStep struct {
@@ -196,12 +269,19 @@ type Limits struct {
 	PIDs   int     `yaml:"pids,omitempty" json:"pids,omitempty"`
 }
 
+// Tunnel is what a module declares for a WireGuard tunnel the hub may route it through. KillSwitch is required: true
+// keeps the module's traffic in the tunnel while the tunnel is down (it fails), false lets it fall back to the server's
+// own line. A tunnel's own setting for the module still wins over it.
+type Tunnel struct {
+	KillSwitch *bool `yaml:"kill_switch" json:"kill_switch"`
+}
+
 // IdentityClaims are the claims of the identity JWT.
 type IdentityClaims struct {
 	Issuer    string `json:"iss"`
 	Audience  string `json:"aud"`           // the module id
-	Subject   string `json:"sub,omitempty"` // the person id; never empty but in an X-Hub-Public token
-	Account   string `json:"acc,omitempty"` // the account id; never empty but in an X-Hub-Public token
+	Subject   string `json:"sub,omitempty"` // the person id; empty only in an X-Hub-Public, an outbox or a requests token
+	Account   string `json:"acc,omitempty"` // the account id; empty only in an X-Hub-Public, an outbox or a requests token
 	Name      string `json:"name"`          // the person's display name
 	Role      string `json:"role"`          // "owner" or "member"
 	Client    string `json:"clt"`           // ClientChatGPT, ClientClaude, ClientApp or ClientHub

@@ -8,7 +8,7 @@
   "required": ["contract", "id", "name", "http", "tools"],
   "properties": {
     "contract": { "const": 1, "description": "The contract version." },
-    "id": { "type": "string", "pattern": "^[a-z][a-z0-9-]{1,30}$", "description": "The module id; the MCP URL is https://<hub>/mcp/<id>." },
+    "id": { "type": "string", "pattern": "^[a-z][a-z0-9-]{1,30}$", "not": { "const": "all" }, "description": "The module id; the MCP URL is https://<hub>/mcp/<id>. \"all\" is the hub's bundle." },
     "name": { "type": "string", "minLength": 1, "maxLength": 40 },
     "description": { "type": "string", "maxLength": 200 },
     "version": { "type": "string" },
@@ -71,20 +71,13 @@
     "setup": {
       "type": "array",
       "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["key", "label", "type"],
-        "properties": {
-          "key": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$" },
-          "label": {
-            "type": "object",
-            "required": ["en"],
-            "additionalProperties": { "type": "string" }
-          },
-          "type": { "enum": ["text", "secret", "sealed"] },
-          "required": { "type": "boolean" },
-          "step": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$", "description": "One of setup_steps[].id; only with setup_steps." }
-        }
+        "$ref": "#/$defs/field",
+        "allOf": [
+          { "not": { "required": ["seal"], "properties": { "seal": { "const": "device" } } } },
+          { "not": { "required": ["type"], "properties": { "type": { "enum": ["datetime", "textarea", "emoji", "choice", "people"] } } } },
+          { "not": { "required": ["options"] } }
+        ],
+        "description": "Setup refuses seal: device (the web app fills the setup, and it cannot seal to a device), the types datetime, textarea, emoji, choice and people, and options (forms only)."
       }
     },
     "setup_scope": {
@@ -129,13 +122,171 @@
         "pids": { "type": "integer", "minimum": 0, "maximum": 1024, "description": "The default is 256." }
       }
     },
+    "tunnel": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kill_switch"],
+      "description": "The module's default for when an admin routes it through a WireGuard tunnel of the hub; the tunnel's own setting for the module wins.",
+      "properties": {
+        "kill_switch": { "type": "boolean", "description": "true: while the tunnel is down the module's traffic fails; false: it falls back to the server's own line." }
+      }
+    },
     "legacy_rest": { "type": "boolean", "deprecated": true, "description": "Ignored. Accepted so that manifests that still carry it parse; leave it out." },
     "person_delete": {
       "type": "boolean",
       "description": "Serve DELETE /hub/v1/person/{person}: the hub erases a person who was removed or deactivated."
+    },
+    "notify": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "enum": ["alert", "call", "confirm"] },
+      "description": "What the module may send to people's devices (alerts, calls, confirmations): serve GET /hub/v1/outbox, POST /hub/v1/outbox/ack and POST /hub/v1/notify/result."
+    },
+    "requests": {
+      "type": "boolean",
+      "description": "Ask the hub for operations (live sessions) over the request channel: serve GET /hub/v1/requests, which the hub keeps a long poll open to, and POST /hub/v1/requests/{id}/result."
+    },
+    "usage": {
+      "type": "boolean",
+      "description": "Report the bytes the module keeps for each account and the bytes that belong to no one: serve GET /hub/v1/usage (scope usage), which the hub asks at most every 10 minutes for the superadmin's resources page. Sizes only, never content."
+    },
+    "tab": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["title", "icon"],
+      "description": "A tab of the module's own in the hub's apps: serve GET /hub/v1/tab and POST /hub/v1/tab/action.",
+      "properties": {
+        "title": {
+          "type": "object",
+          "required": ["en"],
+          "additionalProperties": { "type": "string", "minLength": 1, "maxLength": 20 }
+        },
+        "icon": {
+          "enum": ["airplane", "alarm", "banknote", "bell", "bolt", "book", "calendar", "car", "cart", "chart",
+            "checklist", "clock", "creditcard", "doc", "dumbbell", "folder", "fork", "gear", "heart", "house", "leaf",
+            "list", "mail", "map", "message", "pawprint", "people", "person", "phone", "photo", "pill", "plus", "school", "star",
+            "wallet", "done", "failed", "skipped", "attention", "waiting", "laptop", "server", "link", "key", "faceid",
+            "pencil", "trash", "eye", "checkmark", "pause", "play", "pin", "qrcode", "reset", "disconnect"]
+        }
+      }
+    },
+    "forms": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 20,
+      "propertyNames": { "pattern": "^[a-z][a-z0-9_]{0,31}$" },
+      "description": "Module forms, form id -> form, opened by a tab action's form; serve GET and POST /hub/v1/forms/{form}. Needs tab.",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["title", "fields"],
+        "properties": {
+          "title": { "$ref": "#/$defs/texts", "additionalProperties": { "maxLength": 40 } },
+          "description": { "$ref": "#/$defs/texts", "additionalProperties": { "maxLength": 300 } },
+          "submit": { "$ref": "#/$defs/texts", "additionalProperties": { "maxLength": 24 }, "description": "The submit button's label; absent: the hub's \"Save\"." },
+          "fields": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 20,
+            "items": { "$ref": "#/$defs/field", "not": { "required": ["step"] } },
+            "description": "Fields of the setup form's kind, without step, or of type datetime (RFC 3339 with the UTC offset), textarea, emoji, choice or people (the last three take options; datetime, emoji, choice and people take no autocomplete); labels of at most 60 characters."
+          }
+        }
+      }
+    },
+    "workers": {
+      "type": "object",
+      "maxProperties": 4,
+      "propertyNames": { "pattern": "^[a-z][a-z0-9-]{0,20}$" },
+      "description": "On-demand worker containers, kind -> worker, one per person, from the module's image without its secrets, /data or database; serve POST /hub/v1/workers/{id}/release. Needs requests: true (the module asks for its workers over the request channel).",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["command", "max"],
+        "properties": {
+          "command": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+          "max": { "type": "integer", "minimum": 1, "maximum": 16, "description": "The ceiling of workers of this kind running on the server." },
+          "limits": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "memory": { "type": "string", "pattern": "^[0-9]{1,12}[kmgKMG]?$", "description": "At most 4g; the default is 512m." },
+              "cpus": { "type": "number", "minimum": 0, "maximum": 2, "description": "The default is 1." },
+              "pids": { "type": "integer", "minimum": 0, "maximum": 2048, "description": "The default is 256." }
+            }
+          },
+          "shm": { "type": "string", "pattern": "^[0-9]{1,12}[kmgKMG]?$", "description": "The size of /dev/shm, 64m to 2g; the default is 64m." },
+          "tmpfs": { "type": "string", "pattern": "^[0-9]{1,12}[kmgKMG]?$", "description": "The size of the writable /work, 64m to 8g; the default is 256m." }
+        }
+      }
     }
   },
+  "dependentSchemas": {
+    "workers": { "required": ["requests"], "properties": { "requests": { "const": true } } }
+  },
   "$defs": {
-    "path": { "type": "string", "pattern": "^/", "not": { "pattern": "^/hub(/|$)" } }
+    "path": { "type": "string", "pattern": "^/", "not": { "pattern": "^/hub(/|$)" } },
+    "field": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "label", "type"],
+      "description": "A field of the setup form or of a module form.",
+      "if": { "required": ["type"], "properties": { "type": { "enum": ["datetime", "emoji", "choice", "people"] } } },
+      "then": { "not": { "required": ["autocomplete"] } },
+      "properties": {
+        "key": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$" },
+        "label": {
+          "type": "object",
+          "required": ["en"],
+          "additionalProperties": { "type": "string" }
+        },
+        "type": { "enum": ["text", "secret", "sealed", "datetime", "textarea", "emoji", "choice", "people"], "description": "datetime, textarea, emoji, choice and people only in a form, never in setup." },
+        "required": { "type": "boolean" },
+        "step": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$", "description": "One of setup_steps[].id; only in setup, and only with setup_steps." },
+        "seal": { "enum": ["module", "device"], "description": "Only with type sealed: sealed to the module's key (module, the default) or to the person's own phone (device, only in a module form)." },
+        "autocomplete": {
+          "enum": ["name", "given-name", "family-name", "email", "tel", "url", "username", "current-password",
+            "new-password", "one-time-code", "organization", "street-address", "address-level2", "postal-code",
+            "country-name", "bday"],
+          "description": "An autofill hint (contract.AutocompleteTokens); current-password and new-password only on a secret or sealed field."
+        },
+        "scan": {
+          "enum": ["qr"],
+          "description": "A text field of a module form only: the iPhone app offers its camera and puts a scanned QR code's text into the field."
+        },
+        "pins": {
+          "enum": ["receiver"],
+          "description": "A text field of a module form only, one per form: the fingerprint of a receiver being paired; the phone checks the module's next trust confirmation against it."
+        },
+        "options": {
+          "type": "array",
+          "maxItems": 20,
+          "items": { "$ref": "#/$defs/option" },
+          "description": "Static options of a choice or people field of a module form (a choice needs them unless the module sends them per opening, which replaces these)."
+        },
+        "help": {
+          "$ref": "#/$defs/texts",
+          "additionalProperties": { "maxLength": 120 },
+          "description": "One line of plain text the apps draw under the input, and its accessibility hint."
+        }
+      }
+    },
+    "option": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "label"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[A-Za-z0-9._:-]{1,128}$", "description": "The value sent." },
+        "label": { "$ref": "#/$defs/texts", "additionalProperties": { "maxLength": 60 } },
+        "emoji": { "type": "string", "maxLength": 16, "description": "Optional, before the label." }
+      }
+    },
+    "texts": {
+      "type": "object",
+      "required": ["en"],
+      "propertyNames": { "pattern": "^[a-z]{2,3}(-[A-Za-z0-9]{2,8})?$" },
+      "additionalProperties": { "type": "string", "minLength": 1 }
+    }
   }
 }
