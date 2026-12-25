@@ -300,6 +300,11 @@ func TestConformance(t *testing.T) {
 	rep := conformance.Run(context.Background(), conformance.Config{BaseURL: r.ts.URL, Manifest: m, Signer: r.signer,
 		Issuer: issuer})
 	assert.True(t, rep.OK(), rep.String())
+	require.True(t, m.Usage)
+	for _, check := range []string{"usage: report", "refuse: unsigned usage", "refuse: wrong scope on usage",
+		"refuse: usage with a person"} {
+		assert.Contains(t, rep.String(), check, "the suite checked the usage door")
+	}
 }
 
 // TestConformanceWithoutTelegramApp: the hub's sandbox starts the module with placeholder secrets.

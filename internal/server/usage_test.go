@@ -12,6 +12,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+
+	"github.com/devXpro/family-hub/pkg/contract"
 )
 
 // fakeUsage is a store's usage that counts its scans.
@@ -33,7 +35,7 @@ func TestUsage(t *testing.T) {
 	s := &server{log: zap.NewNop(), usage: &usageCache{src: src, now: func() time.Time { return now }}}
 	get := func() (int, string) {
 		w := httptest.NewRecorder()
-		s.serveUsage(w, httptest.NewRequest(http.MethodGet, pathUsage, nil))
+		s.serveUsage(w, httptest.NewRequest(http.MethodGet, contract.PathUsage, nil))
 		return w.Code, w.Body.String()
 	}
 
@@ -57,7 +59,7 @@ func TestUsage(t *testing.T) {
 	src.accounts, src.shared = nil, 0
 	now = now.Add(usageTTL)
 	_, body = get()
-	var u usage
+	var u contract.Usage
 	require.NoError(t, json.Unmarshal([]byte(body), &u))
 	assert.JSONEq(t, `{"accounts":[],"shared":0}`, body, "accounts is never null")
 
