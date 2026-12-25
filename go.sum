@@ -9,8 +9,8 @@ github.com/coder/websocket v1.8.15/go.mod h1:NX3SzP+inril6yawo5CQXx8+fk145lPDC6p
 github.com/creack/pty v1.1.9/go.mod h1:oKZEueFk5CKHvIhNR5MUki03XCEU+Q6VDXinZuGJ33E=
 github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
 github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
-github.com/devXpro/family-hub v1.19.1-0.20261225054059-2963ce8b0c70 h1:x31HxoK/E/CjUq24yjTYP6RCczjfULPo1iU8Rm1jqvs=
-github.com/devXpro/family-hub v1.19.1-0.20261225054059-2963ce8b0c70/go.mod h1:DyacXwb8N8k8aQ5t56hnnG5GpeJKY6zKRpDeygk2b+U=
+github.com/devXpro/family-hub v1.20.0 h1:Q5+1xJaM/o9c52oIZz2yhHuxBqgl5mRcuc9YyPCaS7Y=
+github.com/devXpro/family-hub v1.20.0/go.mod h1:DyacXwb8N8k8aQ5t56hnnG5GpeJKY6zKRpDeygk2b+U=
 github.com/dlclark/regexp2 v1.12.0 h1:0j4c5qQmnC6XOWNjP3PIXURXN2gWx76rd3KvgdPkCz8=
 github.com/dlclark/regexp2 v1.12.0/go.mod h1:DHkYz0B9wPfa6wondMfaivmHpzrQ3v9q8cnmRbL6yW8=
 github.com/fatih/color v1.19.0 h1:Zp3PiM21/9Ld6FzSKyL5c/BULoe/ONr9KlbYVOfG8+w=

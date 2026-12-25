@@ -5,7 +5,7 @@ go 1.26.0
 toolchain go1.26.11
 
 require (
-	github.com/devXpro/family-hub v1.19.1-0.20261225054059-2963ce8b0c70
+	github.com/devXpro/family-hub v1.20.0
 	github.com/go-faster/errors v0.8.0
 	github.com/gotd/log v0.1.0
 	github.com/gotd/log/logzap v0.1.1
