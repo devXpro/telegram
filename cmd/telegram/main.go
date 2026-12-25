@@ -31,7 +31,7 @@ import (
 
 // version is set at build time (-ldflags "-X main.version=…"); it is also the app version Telegram's Devices list
 // shows.
-var version = "1.2.0"
+var version = "1.3.0"
 
 const listenAddr = ":8080" // http.port in hub-module.yaml
 

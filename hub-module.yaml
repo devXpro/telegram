@@ -7,7 +7,7 @@ name: Telegram
 description: >-
   Your own Telegram in your assistant: read, open files, see who read your messages, react, pin, and send, edit,
   forward or delete what you said yes to. Each person sees only their own.
-version: "1.2.0"
+version: "1.3.0"
 http:
   port: 8080
   health: /healthz
@@ -188,6 +188,8 @@ setup_errors:
     ru: Слишком много попыток облачного пароля. Подождите час и начните заново с номера.
 storage:
   database: mongo
+# The module serves GET /hub/v1/usage: the bytes it keeps for each account (family), for the hub's resources page.
+usage: true
 # Documents intent only: the module talks MTProto straight to Telegram's data centers.
 egress:
   - telegram.org
